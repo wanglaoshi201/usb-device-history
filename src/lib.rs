@@ -8,6 +8,7 @@ pub mod eventlog;
 pub mod mounted;
 pub mod registry;
 pub mod setupapi;
+pub mod ui;
 pub mod vendors;
 pub mod wmi_query;
 
