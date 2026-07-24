@@ -120,7 +120,8 @@ impl UsbDevice {
             || full_text.contains("speaker")
             || full_text.contains("shure")
             || full_text.contains("g735")
-            || full_text.contains("046d:0ad8") // Logitech G735 VID:PID
+            // Logitech G735 VID:PID
+            || full_text.contains("046d:0ad8")
         {
             return DeviceCategory::Audio;
         }

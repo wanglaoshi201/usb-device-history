@@ -6,6 +6,7 @@ pub mod app;
 pub mod device;
 pub mod eventlog;
 pub mod mounted;
+pub mod presentation;
 pub mod registry;
 pub mod setupapi;
 pub mod ui;
