@@ -1,3 +1,5 @@
+use std::io;
+
 use serde::Deserialize;
 use wmi::{COMLibrary, WMIConnection};
 
@@ -11,32 +13,17 @@ pub struct Win32_LogicalDisk {
 }
 
 /// Query WMI for currently connected removable drives
-pub async fn get_removable_drives() -> Vec<(String, Option<String>, Option<String>)> {
-    tokio::task::spawn_blocking(|| get_removable_drives_sync())
-        .await
-        .unwrap_or_default()
-}
+pub fn get_removable_drives() -> io::Result<Vec<(String, Option<String>, Option<String>)>> {
+    let com = COMLibrary::new().map_err(io::Error::other)?;
+    let connection = WMIConnection::new(com).map_err(io::Error::other)?;
+    let query =
+        "SELECT DeviceID, VolumeName, Description FROM Win32_LogicalDisk WHERE DriveType = 2";
+    let results = connection
+        .raw_query::<Win32_LogicalDisk>(query)
+        .map_err(io::Error::other)?;
 
-fn get_removable_drives_sync() -> Vec<(String, Option<String>, Option<String>)> {
-    let mut drives = Vec::new();
-
-    println!("Querying WMI for removable drives...");
-
-    if let Ok(com_con) = COMLibrary::new() {
-        if let Ok(wmi_con) = WMIConnection::new(com_con) {
-            let query = "SELECT DeviceID, VolumeName, Description FROM Win32_LogicalDisk WHERE DriveType = 2";
-            if let Ok(results) = wmi_con.raw_query::<Win32_LogicalDisk>(query) {
-                for disk in results {
-                    drives.push((
-                        disk.device_i_d,
-                        disk.volume_name,
-                        disk.description,
-                    ));
-                }
-            }
-        }
-    }
-
-    println!("  Found {} removable drives currently connected", drives.len());
-    drives
+    Ok(results
+        .into_iter()
+        .map(|disk| (disk.device_i_d, disk.volume_name, disk.description))
+        .collect())
 }

@@ -1,3 +1,7 @@
+use chrono::{DateTime, Local};
+
+use crate::device::UsbDevice;
+
 /// 单个数据源本次扫描的可用状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceState {
@@ -35,5 +39,34 @@ impl SourceStatus {
             self.state,
             SourceState::AccessDenied | SourceState::Corrupt | SourceState::Failed
         )
+    }
+
+    /// 将标准 I/O 错误转换为用户可理解的数据源状态，同时保留原始说明。
+    pub fn from_io_error(name: &'static str, error: &std::io::Error) -> Self {
+        let state = match error.kind() {
+            std::io::ErrorKind::PermissionDenied => SourceState::AccessDenied,
+            std::io::ErrorKind::NotFound => SourceState::Unavailable,
+            _ => SourceState::Failed,
+        };
+        Self {
+            name,
+            state,
+            detail: Some(error.to_string()),
+        }
+    }
+}
+
+/// 一次 USB 扫描的完整、不可变结果。
+#[derive(Debug, Clone)]
+pub struct UsbScanReport {
+    pub scanned_at: DateTime<Local>,
+    pub devices: Vec<UsbDevice>,
+    pub current_removable_drives: Vec<(String, Option<String>, Option<String>)>,
+    pub sources: Vec<SourceStatus>,
+}
+
+impl UsbScanReport {
+    pub fn is_partial(&self) -> bool {
+        self.sources.iter().any(SourceStatus::is_partial)
     }
 }

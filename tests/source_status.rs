@@ -1,4 +1,7 @@
-use usb_device_history::app::{SourceState, SourceStatus};
+use std::io;
+
+use chrono::Local;
+use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
 
 /// 缺少数据源不等于扫描失败；只有实际读取异常才标记为“部分数据”。
 #[test]
@@ -9,4 +12,34 @@ fn only_problem_states_mark_a_scan_partial() {
     assert!(SourceStatus::new("事件日志", SourceState::AccessDenied).is_partial());
     assert!(SourceStatus::new("浏览器数据库", SourceState::Corrupt).is_partial());
     assert!(SourceStatus::new("WMI", SourceState::Failed).is_partial());
+}
+
+#[test]
+fn maps_permission_denied_without_losing_error_detail() {
+    let error = io::Error::from(io::ErrorKind::PermissionDenied);
+
+    let status = SourceStatus::from_io_error("安装日志", &error);
+
+    assert_eq!(status.state, SourceState::AccessDenied);
+    assert!(
+        status
+            .detail
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+    );
+}
+
+#[test]
+fn report_is_partial_when_any_source_failed() {
+    let report = UsbScanReport {
+        scanned_at: Local::now(),
+        devices: Vec::new(),
+        current_removable_drives: Vec::new(),
+        sources: vec![
+            SourceStatus::new("注册表", SourceState::Available),
+            SourceStatus::new("事件日志", SourceState::AccessDenied),
+        ],
+    };
+
+    assert!(report.is_partial());
 }

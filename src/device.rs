@@ -1,8 +1,6 @@
-use std::fmt;
+use crate::vendors::{lookup_vendor, parse_vid_pid};
 use chrono::{DateTime, Utc};
-use colored::*;
 use winreg::RegKey;
-use crate::vendors::{parse_vid_pid, lookup_vendor};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DeviceCategory {
@@ -17,47 +15,38 @@ pub enum DeviceCategory {
 impl DeviceCategory {
     pub fn as_str(&self) -> &str {
         match self {
-            DeviceCategory::Storage => "💾 Storage",
-            DeviceCategory::Input => "🎮 Input Device",
-            DeviceCategory::Audio => "🎵 Audio",
-            DeviceCategory::Mobile => "📱 Mobile Device",
-            DeviceCategory::Hub => "🔌 USB Hub",
-            DeviceCategory::Other => "🔧 Other",
-        }
-    }
-
-    pub fn color(&self) -> Color {
-        match self {
-            DeviceCategory::Storage => Color::Yellow,
-            DeviceCategory::Input => Color::Cyan,
-            DeviceCategory::Audio => Color::Magenta,
-            DeviceCategory::Mobile => Color::Blue,
-            DeviceCategory::Hub => Color::BrightBlack,
-            DeviceCategory::Other => Color::White,
+            DeviceCategory::Storage => "存储设备",
+            DeviceCategory::Input => "输入设备",
+            DeviceCategory::Audio => "音频设备",
+            DeviceCategory::Mobile => "移动设备",
+            DeviceCategory::Hub => "USB 集线器",
+            DeviceCategory::Other => "其他设备",
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct UsbDevice {
-    #[allow(dead_code)]
-    category: String,
     pub vendor_product: String,
     pub serial_number: String,
     pub friendly_name: Option<String>,
     pub device_desc: Option<String>,
-    #[allow(dead_code)]
-    class: Option<String>,
     pub vid: Option<String>,
     pub pid: Option<String>,
     pub vendor_name: Option<String>,
     pub install_time: Option<DateTime<Utc>>,
+    pub install_time_source: Option<&'static str>,
     pub drive_letter: Option<String>,
     pub device_category: DeviceCategory,
 }
 
 impl UsbDevice {
-    pub fn from_registry(category: String, device_type: String, serial: String, key: &RegKey) -> Self {
+    pub fn from_registry(
+        category: String,
+        device_type: String,
+        serial: String,
+        key: &RegKey,
+    ) -> Self {
         let (vid, pid) = parse_vid_pid(&device_type);
         let vendor_name = vid.as_ref().and_then(|v| lookup_vendor(v));
         let friendly_name: Option<String> = key.get_value("FriendlyName").ok();
@@ -65,22 +54,35 @@ impl UsbDevice {
         let class: Option<String> = key.get_value("Class").ok();
 
         // Determine device category
-        let device_category = Self::categorize(&category, &device_type, &friendly_name, &device_desc, &class);
+        let device_category = Self::categorize(
+            &category,
+            &device_type,
+            &friendly_name,
+            &device_desc,
+            &class,
+        );
 
         Self {
-            category,
             vendor_product: device_type,
             serial_number: serial,
             friendly_name,
             device_desc,
-            class,
             vid,
             pid,
             vendor_name,
             install_time: None,
+            install_time_source: None,
             drive_letter: None,
             device_category,
         }
+    }
+
+    /// 返回用于列表显示和去重质量判断的最佳可用名称。
+    pub fn display_name(&self) -> &str {
+        self.friendly_name
+            .as_deref()
+            .or(self.device_desc.as_deref())
+            .unwrap_or("未知 USB 设备")
     }
 
     fn categorize(
@@ -97,7 +99,8 @@ impl UsbDevice {
             friendly_name.as_deref().unwrap_or(""),
             device_desc.as_deref().unwrap_or(""),
             class.as_deref().unwrap_or("")
-        ).to_lowercase();
+        )
+        .to_lowercase();
 
         // Storage devices
         if full_text.contains("storage")
@@ -116,8 +119,8 @@ impl UsbDevice {
             || full_text.contains("headset")
             || full_text.contains("speaker")
             || full_text.contains("shure")
-            || full_text.contains("g735")  // Logitech G735 headset
-            || full_text.contains("046d:0ad8")  // Logitech G735 VID:PID
+            || full_text.contains("g735")
+            || full_text.contains("046d:0ad8") // Logitech G735 VID:PID
         {
             return DeviceCategory::Audio;
         }
@@ -155,61 +158,5 @@ impl UsbDevice {
         }
 
         DeviceCategory::Other
-    }
-}
-
-impl fmt::Display for UsbDevice {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Device category with icon
-        writeln!(f, "  {}", self.device_category.as_str().color(self.device_category.color()).bold())?;
-
-        // VID:PID with vendor
-        if let (Some(vid), Some(pid)) = (&self.vid, &self.pid) {
-            write!(f, "  {}: ", "VID:PID".bright_black())?;
-            write!(f, "{vid}:{pid}")?;
-            if let Some(vendor) = &self.vendor_name {
-                writeln!(f, " ({})", vendor.cyan())?;
-            } else {
-                writeln!(f)?;
-            }
-        }
-
-        // Device name
-        let display_name = self.friendly_name.as_ref()
-            .or(self.device_desc.as_ref())
-            .map(|s| clean_device_name(s));
-
-        if let Some(name) = display_name {
-            writeln!(f, "  {}: {}", "Name".bright_black(), name.bright_white().bold())?;
-        }
-
-        // Serial number (truncated if too long)
-        let serial = if self.serial_number.len() > 60 {
-            format!("{}...", &self.serial_number[..60])
-        } else {
-            self.serial_number.clone()
-        };
-        writeln!(f, "  {}: {}", "Serial".bright_black(), serial.white())?;
-
-        // Installation time
-        if let Some(time) = &self.install_time {
-            writeln!(f, "  {}: {}", "Installed".bright_black(),
-                time.format("%Y-%m-%d %H:%M:%S").to_string().green())?;
-        }
-
-        // Drive letter (for storage devices)
-        if let Some(drive) = &self.drive_letter {
-            writeln!(f, "  {}: {}", "Drive".bright_black(), drive.yellow().bold())?;
-        }
-
-        Ok(())
-    }
-}
-
-fn clean_device_name(name: &str) -> String {
-    if let Some(idx) = name.rfind(';') {
-        name[idx + 1..].trim().to_string()
-    } else {
-        name.to_string()
     }
 }

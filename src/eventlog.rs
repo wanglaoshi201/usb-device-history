@@ -1,47 +1,54 @@
+use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::HashMap;
-use chrono::{DateTime, Utc, NaiveDateTime};
+use std::io;
+
 use windows::Win32::System::EventLog::*;
 use windows::core::PWSTR;
 
 /// Query Windows Event Logs natively for USB device installation timestamps
 /// No PowerShell or wevtutil spawning - uses Windows API directly
-pub async fn get_install_timestamps() -> HashMap<String, DateTime<Utc>> {
+pub fn get_install_timestamps() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let mut timestamps = HashMap::new();
+    let driver = query_driver_frameworks_log();
+    let system = query_system_log();
 
-    println!("Querying Windows Event Logs for installation times...");
-
-    // Try to get timestamps from DriverFrameworks log (more reliable)
-    if let Ok(driver_times) = query_driver_frameworks_log().await {
-        timestamps.extend(driver_times);
-    }
-
-    // Also try System log as fallback
-    if let Ok(system_times) = query_system_log().await {
-        for (key, time) in system_times {
-            timestamps.entry(key).or_insert(time);
+    match (driver, system) {
+        (Err(driver_error), Err(system_error)) => Err(io::Error::new(
+            choose_error_kind(&driver_error, &system_error),
+            format!("{driver_error}; {system_error}"),
+        )),
+        (driver, system) => {
+            if let Ok(driver_times) = driver {
+                timestamps.extend(driver_times);
+            }
+            if let Ok(system_times) = system {
+                for (key, time) in system_times {
+                    timestamps.entry(key).or_insert(time);
+                }
+            }
+            Ok(timestamps)
         }
     }
+}
 
-    if timestamps.is_empty() {
-        println!("  ⚠️  No installation timestamps found.");
-        println!("  Tip: Run as Administrator for full event log access.");
+fn choose_error_kind(first: &io::Error, second: &io::Error) -> io::ErrorKind {
+    if first.kind() == io::ErrorKind::PermissionDenied
+        || second.kind() == io::ErrorKind::PermissionDenied
+    {
+        io::ErrorKind::PermissionDenied
     } else {
-        println!("  Found {} installation timestamps", timestamps.len());
+        io::ErrorKind::Other
     }
-
-    timestamps
 }
 
-/// Query the DriverFrameworks-UserMode operational log
-async fn query_driver_frameworks_log() -> Result<HashMap<String, DateTime<Utc>>, String> {
-    tokio::task::spawn_blocking(|| {
-        query_driver_frameworks_log_sync()
-    })
-    .await
-    .map_err(|e| e.to_string())?
+fn windows_error(context: &str, error: windows::core::Error) -> io::Error {
+    let win32_code = (error.code().0 as u32 & 0xffff) as i32;
+    let kind = io::Error::from_raw_os_error(win32_code).kind();
+    io::Error::new(kind, format!("{context}: {error}"))
 }
 
-fn query_driver_frameworks_log_sync() -> Result<HashMap<String, DateTime<Utc>>, String> {
+/// Query the DriverFrameworks-UserMode operational log.
+fn query_driver_frameworks_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let mut timestamps = HashMap::new();
 
     let channel = "Microsoft-Windows-DriverFrameworks-UserMode/Operational";
@@ -55,7 +62,7 @@ fn query_driver_frameworks_log_sync() -> Result<HashMap<String, DateTime<Utc>>, 
             0x1, // EvtOpenChannelPath
         )
     }
-    .map_err(|e| format!("Failed to open DriverFrameworks log: {}", e))?;
+    .map_err(|error| windows_error("Failed to open DriverFrameworks log", error))?;
 
     // Query for recent events
     let query = "*[System/EventID=2003]"; // Device installation events
@@ -70,8 +77,10 @@ fn query_driver_frameworks_log_sync() -> Result<HashMap<String, DateTime<Utc>>, 
         )
     }
     .map_err(|e| {
-        unsafe { let _ = EvtClose(h_log); }
-        format!("Failed to query events: {}", e)
+        unsafe {
+            let _ = EvtClose(h_log);
+        }
+        windows_error("Failed to query DriverFrameworks events", e)
     })?;
 
     // Read events
@@ -85,7 +94,9 @@ fn query_driver_frameworks_log_sync() -> Result<HashMap<String, DateTime<Utc>>, 
             3000, // 3 second timeout
             0,
             &mut returned,
-        ).is_ok() {
+        )
+        .is_ok()
+        {
             for i in 0..returned as usize {
                 let h_event = EVT_HANDLE(event_handles[i]);
                 if let Some((vid_pid, time)) = parse_event(&h_event) {
@@ -102,30 +113,16 @@ fn query_driver_frameworks_log_sync() -> Result<HashMap<String, DateTime<Utc>>, 
     Ok(timestamps)
 }
 
-/// Query the System log for USB events
-async fn query_system_log() -> Result<HashMap<String, DateTime<Utc>>, String> {
-    tokio::task::spawn_blocking(|| {
-        query_system_log_sync()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-fn query_system_log_sync() -> Result<HashMap<String, DateTime<Utc>>, String> {
+/// Query the System log for USB events.
+fn query_system_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let mut timestamps = HashMap::new();
 
     let channel = "System";
 
     // Open event log channel
     let channel_wide: Vec<u16> = channel.encode_utf16().chain(std::iter::once(0)).collect();
-    let h_log = unsafe {
-        EvtOpenLog(
-            None,
-            PWSTR(channel_wide.as_ptr() as *mut u16),
-            0x1,
-        )
-    }
-    .map_err(|e| format!("Failed to open System log: {}", e))?;
+    let h_log = unsafe { EvtOpenLog(None, PWSTR(channel_wide.as_ptr() as *mut u16), 0x1) }
+        .map_err(|error| windows_error("Failed to open System log", error))?;
 
     // Query for USB-related events
     let query = "*[System/Provider[@Name='Microsoft-Windows-Kernel-PnP'] and System/EventID=400]";
@@ -140,8 +137,10 @@ fn query_system_log_sync() -> Result<HashMap<String, DateTime<Utc>>, String> {
         )
     }
     .map_err(|e| {
-        unsafe { let _ = EvtClose(h_log); }
-        format!("Failed to query System events: {}", e)
+        unsafe {
+            let _ = EvtClose(h_log);
+        }
+        windows_error("Failed to query System events", e)
     })?;
 
     // Read events
@@ -155,7 +154,9 @@ fn query_system_log_sync() -> Result<HashMap<String, DateTime<Utc>>, String> {
             3000,
             0,
             &mut returned,
-        ).is_ok() {
+        )
+        .is_ok()
+        {
             for i in 0..returned as usize {
                 let h_event = EVT_HANDLE(event_handles[i]);
                 if let Some((vid_pid, time)) = parse_event(&h_event) {
@@ -188,15 +189,15 @@ fn parse_event(h_event: &EVT_HANDLE) -> Option<(String, DateTime<Utc>)> {
             Some(buffer.as_mut_ptr() as *mut _),
             &mut used,
             &mut property_count,
-        ).is_err() {
+        )
+        .is_err()
+        {
             return None;
         }
 
         // Convert to string (UTF-16)
-        let xml_slice = std::slice::from_raw_parts(
-            buffer.as_ptr() as *const u16,
-            (used as usize) / 2,
-        );
+        let xml_slice =
+            std::slice::from_raw_parts(buffer.as_ptr() as *const u16, (used as usize) / 2);
         let xml = String::from_utf16_lossy(xml_slice);
 
         // Extract VID/PID from XML
@@ -259,7 +260,7 @@ fn extract_timestamp_from_xml(xml: &str) -> Option<DateTime<Utc>> {
             // Try parsing as naive datetime then convert to UTC
             if let Ok(naive) = NaiveDateTime::parse_from_str(
                 &time_str.replace('T', " ").split('.').next().unwrap_or(""),
-                "%Y-%m-%d %H:%M:%S"
+                "%Y-%m-%d %H:%M:%S",
             ) {
                 return Some(DateTime::from_naive_utc_and_offset(naive, Utc));
             }

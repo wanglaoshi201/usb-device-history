@@ -1,34 +1,13 @@
 use chrono::{DateTime, NaiveDateTime, Utc};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 
 /// Parse setupapi.dev.log for USB device installation timestamps
-pub async fn parse_setupapi_log() -> HashMap<String, DateTime<Utc>> {
-    tokio::task::spawn_blocking(|| parse_setupapi_log_sync())
-        .await
-        .unwrap_or_default()
-}
-
-fn parse_setupapi_log_sync() -> HashMap<String, DateTime<Utc>> {
-    println!("Parsing setupapi.dev.log for installation times...");
-
+pub fn parse_setupapi_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let log_path = r"C:\Windows\INF\setupapi.dev.log";
-
-    let file = match File::open(log_path) {
-        Ok(f) => f,
-        Err(_) => {
-            println!("  ⚠️  Could not open setupapi.dev.log");
-            return HashMap::new();
-        }
-    };
-
-    let timestamps = parse_setupapi_reader(BufReader::new(file));
-    println!(
-        "  Found {} installation timestamps from setupapi.dev.log",
-        timestamps.len()
-    );
-    timestamps
+    let file = File::open(log_path)?;
+    Ok(parse_setupapi_reader(BufReader::new(file)))
 }
 
 /// 解析一个已经打开的 setupapi 日志流。
