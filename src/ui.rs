@@ -14,9 +14,11 @@ use windows::core::{Error, PCWSTR, PWSTR, Result, w};
 
 use crate::ScanReport;
 use crate::app::{SourceState, UsbScanReport};
+use crate::browser::BrowserScanReport;
 use crate::network::NetworkScanReport;
 use crate::presentation::{
-    network_row_values, network_scan_summary, source_status_text, usb_row_values, usb_scan_summary,
+    browser_row_values, browser_scan_summary, network_row_values, network_scan_summary,
+    source_status_text, usb_row_values, usb_scan_summary,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
@@ -48,6 +50,15 @@ const NETWORK_COLUMNS: [(&str, i32); 7] = [
     ("失败或断开原因", 200),
     ("来源", 145),
 ];
+const BROWSER_COLUMNS: [(&str, i32); 7] = [
+    ("访问时间", 145),
+    ("浏览器", 105),
+    ("配置", 100),
+    ("页面标题", 180),
+    ("域名", 145),
+    ("完整 URL", 280),
+    ("来源", 200),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -63,6 +74,7 @@ struct WindowState {
     page: Page,
     title: HWND,
     list: HWND,
+    browser_list: HWND,
     details: HWND,
     placeholder: HWND,
     status: HWND,
@@ -164,6 +176,12 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_NOTIFY => {
+            if let Some(state) = unsafe { window_state(window) } {
+                unsafe { handle_notify(state, lparam) };
+            }
+            LRESULT(0)
+        }
         WM_SCAN_COMPLETE => {
             if let Some(state) = unsafe { window_state(window) } {
                 if let Ok(mut report) = state.receiver.try_recv() {
@@ -228,6 +246,27 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
             LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
         );
     }
+    let browser_list = unsafe {
+        create_control(
+            WS_EX_CLIENTEDGE,
+            WC_LISTVIEWW,
+            PCWSTR::null(),
+            WINDOW_STYLE(
+                WS_CHILD.0 | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_OWNERDATA | LVS_SINGLESEL,
+            ),
+            parent,
+            302,
+        )?
+    };
+    unsafe {
+        SendMessageW(
+            browser_list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            WPARAM(0),
+            LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
+        );
+        set_list_columns(browser_list, &BROWSER_COLUMNS);
+    }
 
     let details = unsafe {
         create_control(
@@ -255,6 +294,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         page: Page::Usb,
         title,
         list,
+        browser_list,
         details,
         placeholder,
         status,
@@ -358,6 +398,45 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32) {
     }
 }
 
+/// 按需向浏览器虚拟列表提供当前可见单元格文本，避免一次创建数万行控件数据。
+unsafe fn handle_notify(state: &WindowState, lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    let header = unsafe { &*(lparam.0 as *const NMHDR) };
+    if header.hwndFrom != state.browser_list || header.code != LVN_GETDISPINFOW {
+        return;
+    }
+    let display = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+    if display.item.iItem < 0 || display.item.iSubItem < 0 {
+        return;
+    }
+    let Some(visit) = state
+        .report
+        .as_ref()
+        .and_then(|report| report.browser.visits.get(display.item.iItem as usize))
+    else {
+        return;
+    };
+    let values = browser_row_values(visit);
+    let Some(value) = values.get(display.item.iSubItem as usize) else {
+        return;
+    };
+    unsafe { copy_to_list_buffer(&display.item, value) };
+}
+
+unsafe fn copy_to_list_buffer(item: &LVITEMW, value: &str) {
+    if item.pszText.0.is_null() || item.cchTextMax <= 0 {
+        return;
+    }
+    let buffer =
+        unsafe { std::slice::from_raw_parts_mut(item.pszText.0, item.cchTextMax as usize) };
+    let text = value.encode_utf16().collect::<Vec<_>>();
+    let length = text.len().min(buffer.len().saturating_sub(1));
+    buffer[..length].copy_from_slice(&text[..length]);
+    buffer[length] = 0;
+}
+
 /// 后台读取 Windows 数据源，完成后只向窗口投递一个轻量通知消息。
 unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     if state.scanning {
@@ -367,7 +446,7 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     let _ = unsafe { EnableWindow(state.refresh, false) };
     let _ = set_text(
         state.status,
-        "正在读取 USB、无线和有线网络历史；窗口可继续操作……",
+        "正在读取 USB、网络和浏览器历史；窗口可继续操作……",
     );
     let sender = state.sender.clone();
     let window_handle = window.0 as usize;
@@ -433,12 +512,38 @@ unsafe fn render_network_report(state: &WindowState, report: &NetworkScanReport)
     let _ = set_text(state.status, &network_scan_summary(report));
 }
 
+unsafe fn render_browser_report(state: &WindowState, report: &BrowserScanReport) {
+    unsafe {
+        SendMessageW(
+            state.browser_list,
+            LVM_SETITEMCOUNT,
+            WPARAM(report.visits.len()),
+            LPARAM(0),
+        );
+    }
+    let mut details = report
+        .sources
+        .iter()
+        .map(source_status_text)
+        .collect::<Vec<_>>();
+    details.push(String::new());
+    details.push(
+        "判读提示：该记录表示浏览器曾把地址写入历史；断网、加载失败或跳转中断时是否留痕取决于浏览器和失败阶段。"
+            .to_string(),
+    );
+    let _ = set_text(state.details, &details.join("\r\n"));
+    let _ = set_text(state.status, &browser_scan_summary(report));
+}
+
 unsafe fn render_source_details(state: &WindowState, report: &ScanReport) {
     let mut lines = vec!["USB 数据源".to_string()];
     lines.extend(report.usb.sources.iter().map(source_status_text));
     lines.push(String::new());
     lines.push("网络数据源".to_string());
     lines.extend(report.network.sources.iter().map(source_status_text));
+    lines.push(String::new());
+    lines.push("浏览器数据源".to_string());
+    lines.extend(report.browser.sources.iter().map(source_status_text));
     let _ = set_text(state.details, &lines.join("\r\n"));
     let _ = set_text(
         state.status,
@@ -455,6 +560,7 @@ unsafe fn update_admin_button(state: &WindowState) {
         .sources
         .iter()
         .chain(report.network.sources.iter())
+        .chain(report.browser.sources.iter())
         .any(|source| source.state == SourceState::AccessDenied);
     let _ = unsafe {
         ShowWindow(
@@ -491,37 +597,31 @@ unsafe fn insert_list_row(list: HWND, row_index: usize, values: &[String; 7]) {
 
 unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     state.page = page;
-    let show_list = matches!(page, Page::Usb | Page::Network);
-    let show_sources = page == Page::Sources;
-    let show_placeholder = !show_list && !show_sources;
+    let show_standard_list = matches!(page, Page::Usb | Page::Network);
+    let show_browser_list = page == Page::Browser;
+    let show_details = show_standard_list || show_browser_list || page == Page::Sources;
+    let show_placeholder = !show_details;
 
-    let _ = unsafe { ShowWindow(state.list, if show_list { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe {
         ShowWindow(
-            state.details,
-            if show_list || show_sources {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
+            state.list,
+            if show_standard_list { SW_SHOW } else { SW_HIDE },
         )
     };
+    let _ = unsafe {
+        ShowWindow(
+            state.browser_list,
+            if show_browser_list { SW_SHOW } else { SW_HIDE },
+        )
+    };
+    let _ = unsafe { ShowWindow(state.details, if show_details { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe {
         ShowWindow(
             state.placeholder,
             if show_placeholder { SW_SHOW } else { SW_HIDE },
         )
     };
-    let _ = unsafe {
-        ShowWindow(
-            state.refresh,
-            if show_list || show_sources {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        )
-    };
+    let _ = unsafe { ShowWindow(state.refresh, SW_SHOW) };
 
     match page {
         Page::Overview => {
@@ -531,9 +631,10 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                 .as_ref()
                 .map(|report| {
                     format!(
-                        "{}\r\n{}\r\n浏览器访问记录：等待浏览器模块接入。",
+                        "{}\r\n{}\r\n{}",
                         usb_scan_summary(&report.usb),
-                        network_scan_summary(&report.network)
+                        network_scan_summary(&report.network),
+                        browser_scan_summary(&report.browser)
                     )
                 })
                 .unwrap_or_else(|| "正在读取本机历史数据……".to_string());
@@ -553,10 +654,9 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
         }
         Page::Browser => {
             let _ = set_text(state.title, "浏览器访问记录");
-            let _ = set_text(
-                state.placeholder,
-                "浏览器历史采集模块将在下一阶段接入；历史记录不等同于网页加载成功证明。",
-            );
+            if let Some(report) = state.report.as_ref() {
+                unsafe { render_browser_report(state, &report.browser) };
+            }
         }
         Page::Sources => {
             let _ = set_text(state.title, "数据源说明");
@@ -596,9 +696,14 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
         )
     };
 
-    if matches!(state.page, Page::Usb | Page::Network) {
+    if matches!(state.page, Page::Usb | Page::Network | Page::Browser) {
         let list_height = (height - 255).max(170);
-        let _ = unsafe { MoveWindow(state.list, content_x, 65, content_width, list_height, true) };
+        let active_list = if state.page == Page::Browser {
+            state.browser_list
+        } else {
+            state.list
+        };
+        let _ = unsafe { MoveWindow(active_list, content_x, 65, content_width, list_height, true) };
         let _ = unsafe {
             MoveWindow(
                 state.details,

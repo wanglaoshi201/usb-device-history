@@ -3,6 +3,7 @@
 //! GUI 和测试通过这里复用同一套只读解析逻辑，避免界面层重复解析 Windows 数据源。
 
 pub mod app;
+pub mod browser;
 pub mod device;
 pub mod eventlog;
 pub mod mounted;
@@ -17,6 +18,7 @@ pub mod wmi_query;
 use std::collections::HashMap;
 
 use app::{SourceState, SourceStatus, UsbScanReport};
+use browser::BrowserScanReport;
 use chrono::{DateTime, Local, Utc};
 use device::UsbDevice;
 use network::NetworkScanReport;
@@ -26,6 +28,7 @@ use network::NetworkScanReport;
 pub struct ScanReport {
     pub usb: UsbScanReport,
     pub network: NetworkScanReport,
+    pub browser: BrowserScanReport,
 }
 
 /// 顺序读取本机已有记录，避免为首版引入线程池和额外同步状态。
@@ -33,6 +36,7 @@ pub fn collect_scan_report() -> ScanReport {
     ScanReport {
         usb: collect_usb_report(),
         network: network::collect_network_report(),
+        browser: browser::collect_browser_report(),
     }
 }
 

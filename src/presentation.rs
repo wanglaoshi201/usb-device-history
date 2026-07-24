@@ -3,6 +3,7 @@
 use chrono::Local;
 
 use crate::app::{SourceState, SourceStatus, UsbScanReport};
+use crate::browser::{BrowserScanReport, BrowserVisit};
 use crate::device::UsbDevice;
 use crate::network::{
     NETWORK_PROFILE_CHANNEL, NLA_CHANNEL, NetworkEvent, NetworkKind, NetworkScanReport,
@@ -127,6 +128,41 @@ pub fn network_scan_summary(report: &NetworkScanReport) -> String {
         wireless,
         other,
         report.events.len(),
+        completeness
+    )
+}
+
+/// 生成浏览器虚拟列表的七个固定列。
+pub fn browser_row_values(visit: &BrowserVisit) -> [String; 7] {
+    [
+        visit
+            .time
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        visit.browser.to_string(),
+        visit.profile.clone(),
+        visit.title.clone().unwrap_or_else(|| "—".to_string()),
+        visit.domain.clone().unwrap_or_else(|| "—".to_string()),
+        visit.url.clone(),
+        visit
+            .source_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "IE URL History COM".to_string()),
+    ]
+}
+
+/// 浏览器页始终附带证据边界，避免把落盘历史误判为成功加载证明。
+pub fn browser_scan_summary(report: &BrowserScanReport) -> String {
+    let completeness = if report.is_partial() {
+        "部分数据源读取失败"
+    } else {
+        "数据源读取完成"
+    };
+    format!(
+        "浏览器访问记录共 {} 条；{}。注意：历史记录表示浏览器曾记录该地址，不能证明网页已成功加载。",
+        report.visits.len(),
         completeness
     )
 }
