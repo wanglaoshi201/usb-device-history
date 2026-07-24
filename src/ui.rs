@@ -12,11 +12,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, PWSTR, Result, w};
 
+use crate::ScanReport;
 use crate::app::{SourceState, UsbScanReport};
-use crate::presentation::{source_status_text, usb_row_values, usb_scan_summary};
+use crate::network::NetworkScanReport;
+use crate::presentation::{
+    network_row_values, network_scan_summary, source_status_text, usb_row_values, usb_scan_summary,
+};
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
-const WM_USB_SCAN_COMPLETE: u32 = WM_APP + 1;
+const WM_SCAN_COMPLETE: u32 = WM_APP + 1;
 
 const ID_NAV_OVERVIEW: i32 = 100;
 const ID_NAV_USB: i32 = 101;
@@ -25,6 +29,25 @@ const ID_NAV_BROWSER: i32 = 103;
 const ID_NAV_SOURCES: i32 = 104;
 const ID_REFRESH: i32 = 200;
 const ID_ADMIN_RESCAN: i32 = 201;
+
+const USB_COLUMNS: [(&str, i32); 7] = [
+    ("类别", 85),
+    ("设备名称", 205),
+    ("VID:PID", 90),
+    ("序列号", 155),
+    ("厂商", 120),
+    ("安装时间", 145),
+    ("来源", 125),
+];
+const NETWORK_COLUMNS: [(&str, i32); 7] = [
+    ("时间", 145),
+    ("类型", 105),
+    ("状态", 80),
+    ("网络名称 / SSID", 155),
+    ("网卡 / 说明", 175),
+    ("失败或断开原因", 200),
+    ("来源", 145),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -46,9 +69,9 @@ struct WindowState {
     refresh: HWND,
     admin_rescan: HWND,
     nav_buttons: [HWND; 5],
-    sender: Sender<UsbScanReport>,
-    receiver: Receiver<UsbScanReport>,
-    report: Option<UsbScanReport>,
+    sender: Sender<ScanReport>,
+    receiver: Receiver<ScanReport>,
+    report: Option<ScanReport>,
     scanning: bool,
 }
 
@@ -123,7 +146,7 @@ unsafe extern "system" fn window_proc(
                 let state = Box::into_raw(Box::new(state));
                 unsafe { store_window_state(window, state) };
                 unsafe { show_page(window, &mut *state, Page::Usb) };
-                unsafe { start_usb_scan(window, &mut *state) };
+                unsafe { start_scan(window, &mut *state) };
                 LRESULT(0)
             }
             Err(_) => LRESULT(-1),
@@ -141,16 +164,17 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
-        WM_USB_SCAN_COMPLETE => {
+        WM_SCAN_COMPLETE => {
             if let Some(state) = unsafe { window_state(window) } {
                 if let Ok(mut report) = state.receiver.try_recv() {
                     report
+                        .usb
                         .devices
                         .sort_by(|left, right| right.install_time.cmp(&left.install_time));
                     state.scanning = false;
                     let _ = unsafe { EnableWindow(state.refresh, true) };
-                    unsafe { render_usb_report(state, &report) };
                     state.report = Some(report);
+                    unsafe { update_admin_button(state) };
                     unsafe { show_page(window, state, state.page) };
                 }
             }
@@ -203,7 +227,6 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
             WPARAM(0),
             LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
         );
-        add_usb_columns(list);
     }
 
     let details = unsafe {
@@ -298,16 +321,11 @@ unsafe fn create_control(
     }
 }
 
-unsafe fn add_usb_columns(list: HWND) {
-    let columns = [
-        ("类别", 85),
-        ("设备名称", 205),
-        ("VID:PID", 90),
-        ("序列号", 155),
-        ("厂商", 120),
-        ("安装时间", 145),
-        ("来源", 125),
-    ];
+unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32); 7]) {
+    unsafe {
+        SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+    }
+    while unsafe { SendMessageW(list, LVM_DELETECOLUMN, WPARAM(0), LPARAM(0)) }.0 != 0 {}
     for (index, (name, width)) in columns.iter().enumerate() {
         let mut text = wide(name);
         let column = LVCOLUMNW {
@@ -334,36 +352,37 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32) {
         ID_NAV_NETWORK => unsafe { show_page(window, state, Page::Network) },
         ID_NAV_BROWSER => unsafe { show_page(window, state, Page::Browser) },
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
-        ID_REFRESH => unsafe { start_usb_scan(window, state) },
+        ID_REFRESH => unsafe { start_scan(window, state) },
         ID_ADMIN_RESCAN => unsafe { launch_elevated_copy(window) },
         _ => {}
     }
 }
 
 /// 后台读取 Windows 数据源，完成后只向窗口投递一个轻量通知消息。
-unsafe fn start_usb_scan(window: HWND, state: &mut WindowState) {
+unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     if state.scanning {
         return;
     }
     state.scanning = true;
     let _ = unsafe { EnableWindow(state.refresh, false) };
-    let _ = set_text(state.status, "正在读取 USB 注册表、安装日志和事件日志……");
+    let _ = set_text(
+        state.status,
+        "正在读取 USB、无线和有线网络历史；窗口可继续操作……",
+    );
     let sender = state.sender.clone();
     let window_handle = window.0 as usize;
 
     thread::spawn(move || {
-        let report = crate::collect_usb_report();
+        let report = crate::collect_scan_report();
         if sender.send(report).is_ok() {
             let window = HWND(window_handle as *mut c_void);
-            let _ = unsafe { PostMessageW(window, WM_USB_SCAN_COMPLETE, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe { PostMessageW(window, WM_SCAN_COMPLETE, WPARAM(0), LPARAM(0)) };
         }
     });
 }
 
 unsafe fn render_usb_report(state: &WindowState, report: &UsbScanReport) {
-    unsafe {
-        SendMessageW(state.list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-    }
+    unsafe { set_list_columns(state.list, &USB_COLUMNS) };
     for (row_index, device) in report.devices.iter().enumerate() {
         let values = usb_row_values(device);
         unsafe { insert_list_row(state.list, row_index, &values) };
@@ -396,10 +415,46 @@ unsafe fn render_usb_report(state: &WindowState, report: &UsbScanReport) {
     }
     let _ = set_text(state.details, &details.join("\r\n"));
     let _ = set_text(state.status, &usb_scan_summary(report));
+}
 
-    let needs_admin = report
+unsafe fn render_network_report(state: &WindowState, report: &NetworkScanReport) {
+    unsafe { set_list_columns(state.list, &NETWORK_COLUMNS) };
+    for (row_index, event) in report.events.iter().enumerate() {
+        let values = network_row_values(event);
+        unsafe { insert_list_row(state.list, row_index, &values) };
+    }
+    let details = report
         .sources
         .iter()
+        .map(source_status_text)
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let _ = set_text(state.details, &details);
+    let _ = set_text(state.status, &network_scan_summary(report));
+}
+
+unsafe fn render_source_details(state: &WindowState, report: &ScanReport) {
+    let mut lines = vec!["USB 数据源".to_string()];
+    lines.extend(report.usb.sources.iter().map(source_status_text));
+    lines.push(String::new());
+    lines.push("网络数据源".to_string());
+    lines.extend(report.network.sources.iter().map(source_status_text));
+    let _ = set_text(state.details, &lines.join("\r\n"));
+    let _ = set_text(
+        state.status,
+        "数据源彼此独立；“系统未提供”“无记录”和“读取失败”会分别显示。",
+    );
+}
+
+unsafe fn update_admin_button(state: &WindowState) {
+    let Some(report) = state.report.as_ref() else {
+        return;
+    };
+    let needs_admin = report
+        .usb
+        .sources
+        .iter()
+        .chain(report.network.sources.iter())
         .any(|source| source.state == SourceState::AccessDenied);
     let _ = unsafe {
         ShowWindow(
@@ -436,15 +491,15 @@ unsafe fn insert_list_row(list: HWND, row_index: usize, values: &[String; 7]) {
 
 unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     state.page = page;
-    let show_usb = page == Page::Usb;
+    let show_list = matches!(page, Page::Usb | Page::Network);
     let show_sources = page == Page::Sources;
-    let show_placeholder = !show_usb && !show_sources;
+    let show_placeholder = !show_list && !show_sources;
 
-    let _ = unsafe { ShowWindow(state.list, if show_usb { SW_SHOW } else { SW_HIDE }) };
+    let _ = unsafe { ShowWindow(state.list, if show_list { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe {
         ShowWindow(
             state.details,
-            if show_usb || show_sources {
+            if show_list || show_sources {
                 SW_SHOW
             } else {
                 SW_HIDE
@@ -460,7 +515,7 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     let _ = unsafe {
         ShowWindow(
             state.refresh,
-            if show_usb || show_sources {
+            if show_list || show_sources {
                 SW_SHOW
             } else {
                 SW_HIDE
@@ -474,16 +529,27 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
             let text = state
                 .report
                 .as_ref()
-                .map(usb_scan_summary)
+                .map(|report| {
+                    format!(
+                        "{}\r\n{}\r\n浏览器访问记录：等待浏览器模块接入。",
+                        usb_scan_summary(&report.usb),
+                        network_scan_summary(&report.network)
+                    )
+                })
                 .unwrap_or_else(|| "正在读取本机历史数据……".to_string());
             let _ = set_text(state.placeholder, &text);
         }
         Page::Usb => {
             let _ = set_text(state.title, "USB 插拔历史");
+            if let Some(report) = state.report.as_ref() {
+                unsafe { render_usb_report(state, &report.usb) };
+            }
         }
         Page::Network => {
             let _ = set_text(state.title, "有线与无线网络记录");
-            let _ = set_text(state.placeholder, "网络历史采集模块将在下一阶段接入。");
+            if let Some(report) = state.report.as_ref() {
+                unsafe { render_network_report(state, &report.network) };
+            }
         }
         Page::Browser => {
             let _ = set_text(state.title, "浏览器访问记录");
@@ -493,7 +559,10 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
             );
         }
         Page::Sources => {
-            let _ = set_text(state.title, "USB 数据源说明");
+            let _ = set_text(state.title, "数据源说明");
+            if let Some(report) = state.report.as_ref() {
+                unsafe { render_source_details(state, report) };
+            }
         }
     }
     unsafe { layout_controls(window, state) };
@@ -527,7 +596,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
         )
     };
 
-    if state.page == Page::Usb {
+    if matches!(state.page, Page::Usb | Page::Network) {
         let list_height = (height - 255).max(170);
         let _ = unsafe { MoveWindow(state.list, content_x, 65, content_width, list_height, true) };
         let _ = unsafe {

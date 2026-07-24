@@ -6,6 +6,7 @@ pub mod app;
 pub mod device;
 pub mod eventlog;
 pub mod mounted;
+pub mod network;
 pub mod presentation;
 pub mod registry;
 pub mod setupapi;
@@ -18,6 +19,22 @@ use std::collections::HashMap;
 use app::{SourceState, SourceStatus, UsbScanReport};
 use chrono::{DateTime, Local, Utc};
 use device::UsbDevice;
+use network::NetworkScanReport;
+
+/// 一次完整扫描的结果；各采集器相互独立，失败只影响对应页面。
+#[derive(Debug, Clone)]
+pub struct ScanReport {
+    pub usb: UsbScanReport,
+    pub network: NetworkScanReport,
+}
+
+/// 顺序读取本机已有记录，避免为首版引入线程池和额外同步状态。
+pub fn collect_scan_report() -> ScanReport {
+    ScanReport {
+        usb: collect_usb_report(),
+        network: network::collect_network_report(),
+    }
+}
 
 /// 读取并合并当前机器上的 USB 历史数据。
 ///
