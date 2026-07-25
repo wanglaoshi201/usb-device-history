@@ -52,22 +52,12 @@ pub fn collect_scan_report() -> ScanReport {
 /// 每个数据源独立记录状态；单个来源失败不会丢弃其他来源已经取得的数据。
 pub fn collect_usb_report() -> UsbScanReport {
     let mut sources = Vec::new();
-    let mut devices = match registry::collect_devices() {
-        Ok(devices) => {
-            sources.push(status_from_count(
-                r"USB 注册表（HKLM\SYSTEM\CurrentControlSet\Enum\USB、USBSTOR）",
-                devices.len(),
-            ));
-            devices
-        }
-        Err(error) => {
-            sources.push(SourceStatus::from_io_error(
-                r"USB 注册表（HKLM\SYSTEM\CurrentControlSet\Enum\USB、USBSTOR）",
-                &error,
-            ));
-            Vec::new()
-        }
-    };
+    let mut devices = Vec::new();
+    append_registry_report(
+        registry::collect_registry_evidence(),
+        &mut devices,
+        &mut sources,
+    );
 
     match setupapi::parse_setupapi_log() {
         Ok(timestamps) => {
@@ -108,18 +98,7 @@ pub fn collect_usb_report() -> UsbScanReport {
     }
 
     match mounted::get_mounted_devices() {
-        Ok(mounted) => sources.push(if mounted.truncated {
-            SourceStatus {
-                name: r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
-                state: SourceState::Truncated,
-                detail: Some("最多读取前 50000 个注册表值".to_string()),
-            }
-        } else {
-            status_from_count(
-                r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
-                mounted.records.len(),
-            )
-        }),
+        Ok(mounted) => sources.push(mounted.source_status()),
         Err(error) => sources.push(SourceStatus::from_io_error(
             r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
             &error,
@@ -143,6 +122,15 @@ pub fn collect_usb_report() -> UsbScanReport {
         current_removable_drives,
         sources,
     }
+}
+
+fn append_registry_report(
+    report: registry::RegistryEvidenceReport,
+    devices: &mut Vec<UsbDevice>,
+    sources: &mut Vec<SourceStatus>,
+) {
+    devices.extend(report.devices);
+    sources.extend(report.sources);
 }
 
 fn status_from_count(name: &'static str, count: usize) -> SourceStatus {
@@ -268,5 +256,38 @@ fn name_quality(device: &UsbDevice) -> usize {
         1
     } else {
         name.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_registry_report;
+    use crate::app::{SourceState, SourceStatus};
+    use crate::device::UsbDevice;
+    use crate::registry::RegistryEvidenceReport;
+
+    #[test]
+    fn registry_report_merge_preserves_partial_source_state() {
+        let report = RegistryEvidenceReport {
+            devices: vec![UsbDevice::from_parts_for_evidence(
+                "VID_0781&PID_5591".to_string(),
+                "SERIAL-A".to_string(),
+                None,
+            )],
+            evidence: Vec::new(),
+            sources: vec![SourceStatus {
+                name: "USB 注册表设备",
+                state: SourceState::AccessDenied,
+                detail: Some("已保留 1 条，部分节点失败".to_string()),
+            }],
+        };
+        let mut devices = Vec::new();
+        let mut sources = Vec::new();
+
+        append_registry_report(report, &mut devices, &mut sources);
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].state, SourceState::AccessDenied);
     }
 }

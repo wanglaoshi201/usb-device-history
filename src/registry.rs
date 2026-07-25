@@ -49,10 +49,10 @@ struct BranchScan<T> {
     records: Vec<T>,
     candidate_count: usize,
     truncated: bool,
-    error_count: usize,
-    first_error: Option<String>,
-    access_denied: bool,
-    failed: bool,
+    access_denied_count: usize,
+    access_denied_detail: Option<String>,
+    failed_count: usize,
+    failed_detail: Option<String>,
 }
 
 impl<T> Default for BranchScan<T> {
@@ -61,32 +61,33 @@ impl<T> Default for BranchScan<T> {
             records: Vec::new(),
             candidate_count: 0,
             truncated: false,
-            error_count: 0,
-            first_error: None,
-            access_denied: false,
-            failed: false,
+            access_denied_count: 0,
+            access_denied_detail: None,
+            failed_count: 0,
+            failed_detail: None,
         }
     }
 }
 
 impl<T> BranchScan<T> {
     fn record_error(&mut self, error: io::Error) {
-        self.error_count += 1;
-        self.first_error.get_or_insert_with(|| error.to_string());
         if error.kind() == io::ErrorKind::PermissionDenied {
-            self.access_denied = true;
+            self.access_denied_count += 1;
+            self.access_denied_detail
+                .get_or_insert_with(|| error.to_string());
         } else {
-            self.failed = true;
+            self.failed_count += 1;
+            self.failed_detail.get_or_insert_with(|| error.to_string());
         }
     }
 
     fn source_status(&self, name: &'static str, path: &str) -> SourceStatus {
-        let state = if self.truncated {
-            SourceState::Truncated
-        } else if self.failed {
+        let state = if self.failed_count > 0 {
             SourceState::Failed
-        } else if self.access_denied {
+        } else if self.access_denied_count > 0 {
             SourceState::AccessDenied
+        } else if self.truncated {
+            SourceState::Truncated
         } else if self.records.is_empty() {
             SourceState::Empty
         } else {
@@ -97,11 +98,16 @@ impl<T> BranchScan<T> {
             self.candidate_count,
             self.records.len()
         );
-        if self.error_count > 0 {
+        let error_count = self.failed_count + self.access_denied_count;
+        if error_count > 0 {
+            let representative = self
+                .failed_detail
+                .as_deref()
+                .or(self.access_denied_detail.as_deref())
+                .unwrap_or("未知错误");
             detail.push_str(&format!(
-                "；部分节点失败（{} 处，首个错误：{}）",
-                self.error_count,
-                self.first_error.as_deref().unwrap_or("未知错误")
+                "；部分节点失败（{error_count} 处：读取失败 {}，权限不足 {}；代表错误：{representative}）",
+                self.failed_count, self.access_denied_count
             ));
         }
         if self.truncated {
@@ -123,6 +129,31 @@ where
     let items = iterator.by_ref().take(limit).collect();
     let truncated = iterator.next().is_some();
     (items, truncated)
+}
+
+/// 过滤 Windows 根据端口拓扑生成的实例片段和既有占位串，只保留稳定序列号。
+pub(crate) fn stable_serial_from_instance(value: &str) -> Option<String> {
+    let value = value.trim();
+    let upper = value.to_ascii_uppercase();
+    if upper.len() < 4 || upper == "000000000000" || upper == "FFFFFFFFFFFF" {
+        return None;
+    }
+
+    let parts: Vec<&str> = upper.split('&').collect();
+    let generated = parts.len() >= 4
+        && !parts[0].is_empty()
+        && parts[0].len() <= 2
+        && parts[0]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        && parts[1].len() >= 4
+        && parts[1]
+            .chars()
+            .all(|character| character.is_ascii_hexdigit())
+        && parts[2..].iter().all(|part| {
+            !part.is_empty() && part.chars().all(|character| character.is_ascii_digit())
+        });
+    (!generated).then(|| value.to_string())
 }
 
 /// 将旧版 USB/USBSTOR 库存设备转换为不带虚构时间的统一证据。
@@ -162,14 +193,14 @@ fn device_to_evidence_for_branch(device: &UsbDevice, branch: &str) -> UsbEvidenc
     evidence.pid = device.pid.clone();
     evidence.container_id = device.container_id.clone();
 
-    let serial = device.serial_number.trim();
-    if !serial.is_empty() {
-        evidence.serial = Some(serial.to_string());
+    let raw_serial = device.serial_number.trim();
+    evidence.serial = stable_serial_from_instance(raw_serial);
+    if !raw_serial.is_empty() {
         evidence.source_locator.push('\\');
-        evidence.source_locator.push_str(serial);
+        evidence.source_locator.push_str(raw_serial);
     }
-    if !device.vendor_product.trim().is_empty() && !serial.is_empty() {
-        let identity = format!(r"{branch}\{}\{}", device.vendor_product.trim(), serial);
+    if !device.vendor_product.trim().is_empty() && !raw_serial.is_empty() {
+        let identity = format!(r"{branch}\{}\{}", device.vendor_product.trim(), raw_serial);
         if structured_usb {
             evidence.device_instance = Some(identity);
         } else if branch == "USBSTOR" {
@@ -357,26 +388,9 @@ pub fn collect_registry_evidence() -> RegistryEvidenceReport {
     report
 }
 
-/// 保留旧 Result API；只有 USB 与 USBSTOR 两个根都打不开时才返回错误。
+/// 保留旧 Result 签名；完整分支状态由 `collect_registry_evidence` 提供。
 pub fn collect_devices() -> io::Result<Vec<UsbDevice>> {
-    let mut devices = Vec::new();
-    let mut successful_roots = 0usize;
-    let mut first_error = None;
-    for (_, category, path) in DEVICE_BRANCHES {
-        match collect_devices_from_path(category, path) {
-            Ok(scan) => {
-                successful_roots += 1;
-                devices.extend(scan.records);
-            }
-            Err(error) => {
-                first_error.get_or_insert(error);
-            }
-        }
-    }
-    if successful_roots == 0 {
-        return Err(first_error.unwrap_or_else(|| io::Error::other("USB 注册表分支均读取失败")));
-    }
-    Ok(devices)
+    Ok(collect_registry_evidence().devices)
 }
 
 /// 深度优先枚举键名、完整相对路径和字符串值，候选总数达到上限后立即停止。
@@ -489,7 +503,8 @@ fn identity_to_evidence(
     let (vid, pid) = parse_vid_pid(identity);
     evidence.vid = vid;
     evidence.pid = pid;
-    evidence.serial = extract_serial_from_identity(identity);
+    evidence.serial = extract_serial_from_identity(identity)
+        .and_then(|serial| stable_serial_from_instance(&serial));
     if identity.to_ascii_uppercase().contains("USBSTOR") {
         evidence.storage_id = Some(identity.to_string());
     } else {
@@ -531,7 +546,7 @@ fn error_status(name: &'static str, path: &str, error: &io::Error) -> SourceStat
 mod tests {
     use super::{
         BranchScan, device_to_evidence_for_branch, extract_serial_from_identity,
-        identity_to_evidence, take_limited,
+        identity_to_evidence, stable_serial_from_instance, take_limited,
     };
     use crate::app::SourceState;
     use crate::device::UsbDevice;
@@ -600,6 +615,38 @@ mod tests {
     }
 
     #[test]
+    fn rejects_generated_and_placeholder_serials_without_rejecting_real_values() {
+        assert_eq!(stable_serial_from_instance("6&2B123ABC&0&3"), None);
+        assert_eq!(stable_serial_from_instance("FFFFFFFFFFFF"), None);
+        assert_eq!(stable_serial_from_instance("000"), None);
+        assert_eq!(
+            stable_serial_from_instance("SERIAL-A").as_deref(),
+            Some("SERIAL-A")
+        );
+        assert_eq!(
+            stable_serial_from_instance("SERIAL-A&0").as_deref(),
+            Some("SERIAL-A&0")
+        );
+    }
+
+    #[test]
+    fn generated_instance_keeps_raw_identity_but_not_a_strong_serial() {
+        let device = UsbDevice::from_parts_for_evidence(
+            "VID_0781&PID_5591".to_string(),
+            "6&2B123ABC&0&3".to_string(),
+            None,
+        );
+
+        let evidence = device_to_evidence_for_branch(&device, "USB");
+
+        assert_eq!(evidence.serial, None);
+        assert_eq!(
+            evidence.device_instance.as_deref(),
+            Some(r"USB\VID_0781&PID_5591\6&2B123ABC&0&3")
+        );
+    }
+
+    #[test]
     fn partial_permission_error_keeps_records_and_reports_access_denied() {
         let mut scan = BranchScan::default();
         scan.records.extend([evidence(), evidence()]);
@@ -615,19 +662,19 @@ mod tests {
     }
 
     #[test]
-    fn truncation_takes_precedence_over_node_errors() {
+    fn failed_error_takes_precedence_and_still_reports_truncation() {
         let mut scan = BranchScan::<UsbEvidenceRecord>::default();
         scan.truncated = true;
+        scan.record_error(io::Error::from(io::ErrorKind::PermissionDenied));
         scan.record_error(io::Error::other("损坏节点"));
 
         let status = scan.source_status("测试分支", r"SYSTEM\Test");
 
-        assert_eq!(status.state, SourceState::Truncated);
-        assert!(
-            status
-                .detail
-                .as_deref()
-                .is_some_and(|detail| detail.contains("结果未完整"))
-        );
+        assert_eq!(status.state, SourceState::Failed);
+        assert!(status.detail.as_deref().is_some_and(|detail| {
+            detail.contains("已保留 0 条")
+                && detail.contains("2 处")
+                && detail.contains("结果未完整")
+        }));
     }
 }
