@@ -388,9 +388,41 @@ pub fn collect_registry_evidence() -> RegistryEvidenceReport {
     report
 }
 
-/// 保留旧 Result 签名；完整分支状态由 `collect_registry_evidence` 提供。
+/// 汇总旧接口的设备分支结果：只要至少一个根读取成功，就保留成功分支的数据；
+/// 所有根都失败时返回首个错误，避免把采集失败误报成“未发现设备”。
+fn merge_device_branch_results(
+    results: impl IntoIterator<Item = io::Result<BranchScan<UsbDevice>>>,
+) -> io::Result<Vec<UsbDevice>> {
+    let mut devices = Vec::new();
+    let mut has_successful_root = false;
+    let mut first_error = None;
+
+    for result in results {
+        match result {
+            Ok(scan) => {
+                has_successful_root = true;
+                devices.extend(scan.records);
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    if has_successful_root {
+        Ok(devices)
+    } else {
+        Err(first_error.unwrap_or_else(|| io::Error::other("USB 注册表设备分支均读取失败")))
+    }
+}
+
+/// 保留旧 Result 签名，仅采集 USB 与 USBSTOR 两个传统设备分支。
 pub fn collect_devices() -> io::Result<Vec<UsbDevice>> {
-    Ok(collect_registry_evidence().devices)
+    merge_device_branch_results(
+        DEVICE_BRANCHES
+            .iter()
+            .map(|(_, category, path)| collect_devices_from_path(category, path)),
+    )
 }
 
 /// 深度优先枚举键名、完整相对路径和字符串值，候选总数达到上限后立即停止。
@@ -546,7 +578,8 @@ fn error_status(name: &'static str, path: &str, error: &io::Error) -> SourceStat
 mod tests {
     use super::{
         BranchScan, device_to_evidence_for_branch, extract_serial_from_identity,
-        identity_to_evidence, stable_serial_from_instance, take_limited,
+        identity_to_evidence, merge_device_branch_results, stable_serial_from_instance,
+        take_limited,
     };
     use crate::app::SourceState;
     use crate::device::UsbDevice;
@@ -555,6 +588,43 @@ mod tests {
 
     fn evidence() -> UsbEvidenceRecord {
         UsbEvidenceRecord::new(EvidenceAction::Seen, None, "测试", "测试")
+    }
+
+    fn device() -> UsbDevice {
+        UsbDevice::from_parts_for_evidence(
+            "VID_0781&PID_5591".to_string(),
+            "SERIAL-A".to_string(),
+            None,
+        )
+    }
+
+    #[test]
+    fn legacy_merge_errors_when_both_device_roots_fail() {
+        let results: Vec<io::Result<BranchScan<UsbDevice>>> = vec![
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        ];
+
+        let error = merge_device_branch_results(results)
+            .expect_err("all failed device roots must remain an error");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn legacy_merge_keeps_successful_branch_when_other_root_fails() {
+        let mut successful_scan = BranchScan::default();
+        successful_scan.records.push(device());
+        let results = vec![
+            Ok(successful_scan),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        ];
+
+        let devices =
+            merge_device_branch_results(results).expect("one successful root should be sufficient");
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].serial_number, "SERIAL-A");
     }
 
     #[test]
