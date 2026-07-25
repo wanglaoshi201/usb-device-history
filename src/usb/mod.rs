@@ -2,3 +2,4 @@
 
 pub mod correlate;
 pub mod model;
+pub mod user_artifacts;
