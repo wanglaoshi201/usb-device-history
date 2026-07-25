@@ -43,17 +43,76 @@ pub struct RegistryEvidenceReport {
     pub sources: Vec<SourceStatus>,
 }
 
+/// 单个已打开注册表根下的增量结果；节点错误不清空已取得的兄弟记录。
 #[derive(Debug)]
-struct DeviceBranchReport {
-    devices: Vec<UsbDevice>,
+struct BranchScan<T> {
+    records: Vec<T>,
+    candidate_count: usize,
     truncated: bool,
+    error_count: usize,
+    first_error: Option<String>,
+    access_denied: bool,
+    failed: bool,
 }
 
-#[derive(Debug)]
-struct IdentityBranchReport {
-    evidence: Vec<UsbEvidenceRecord>,
-    truncated: bool,
-    candidate_count: usize,
+impl<T> Default for BranchScan<T> {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            candidate_count: 0,
+            truncated: false,
+            error_count: 0,
+            first_error: None,
+            access_denied: false,
+            failed: false,
+        }
+    }
+}
+
+impl<T> BranchScan<T> {
+    fn record_error(&mut self, error: io::Error) {
+        self.error_count += 1;
+        self.first_error.get_or_insert_with(|| error.to_string());
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            self.access_denied = true;
+        } else {
+            self.failed = true;
+        }
+    }
+
+    fn source_status(&self, name: &'static str, path: &str) -> SourceStatus {
+        let state = if self.truncated {
+            SourceState::Truncated
+        } else if self.failed {
+            SourceState::Failed
+        } else if self.access_denied {
+            SourceState::AccessDenied
+        } else if self.records.is_empty() {
+            SourceState::Empty
+        } else {
+            SourceState::Available
+        };
+        let mut detail = format!(
+            r"HKLM\{path}：检查 {} 个候选，已保留 {} 条",
+            self.candidate_count,
+            self.records.len()
+        );
+        if self.error_count > 0 {
+            detail.push_str(&format!(
+                "；部分节点失败（{} 处，首个错误：{}）",
+                self.error_count,
+                self.first_error.as_deref().unwrap_or("未知错误")
+            ));
+        }
+        if self.truncated {
+            detail.push_str("；达到 50000 项上限，结果未完整");
+        }
+        SourceStatus {
+            name,
+            state,
+            detail: Some(detail),
+        }
+    }
 }
 
 /// 从迭代器保留至多 `limit` 项，并只多读取一项判断是否真正超限。
@@ -68,11 +127,36 @@ where
 
 /// 将旧版 USB/USBSTOR 库存设备转换为不带虚构时间的统一证据。
 pub fn device_to_evidence(device: &UsbDevice) -> UsbEvidenceRecord {
+    let upper_type = device.vendor_product.to_ascii_uppercase();
+    let branch = if device.vid.is_some()
+        && device.pid.is_some()
+        && upper_type.contains("VID_")
+        && upper_type.contains("PID_")
+    {
+        "USB"
+    } else {
+        "USBSTOR"
+    };
+    device_to_evidence_for_branch(device, branch)
+}
+
+fn device_to_evidence_for_branch(device: &UsbDevice, branch: &str) -> UsbEvidenceRecord {
+    let upper_type = device.vendor_product.to_ascii_uppercase();
+    let structured_usb = branch == "USB"
+        && device.vid.is_some()
+        && device.pid.is_some()
+        && upper_type.contains("VID_")
+        && upper_type.contains("PID_");
+    let mut source_locator = format!(r"HKLM\SYSTEM\CurrentControlSet\Enum\{branch}");
+    if !device.vendor_product.trim().is_empty() {
+        source_locator.push('\\');
+        source_locator.push_str(device.vendor_product.trim());
+    }
     let mut evidence = UsbEvidenceRecord::new(
         EvidenceAction::Seen,
         None,
         "USB 设备注册表库存",
-        r"HKLM\SYSTEM\CurrentControlSet\Enum\USB、USBSTOR",
+        source_locator,
     );
     evidence.vid = device.vid.clone();
     evidence.pid = device.pid.clone();
@@ -81,10 +165,16 @@ pub fn device_to_evidence(device: &UsbDevice) -> UsbEvidenceRecord {
     let serial = device.serial_number.trim();
     if !serial.is_empty() {
         evidence.serial = Some(serial.to_string());
+        evidence.source_locator.push('\\');
+        evidence.source_locator.push_str(serial);
     }
     if !device.vendor_product.trim().is_empty() && !serial.is_empty() {
-        evidence.device_instance =
-            Some(format!(r"USB\{}\{}", device.vendor_product.trim(), serial));
+        let identity = format!(r"{branch}\{}\{}", device.vendor_product.trim(), serial);
+        if structured_usb {
+            evidence.device_instance = Some(identity);
+        } else if branch == "USBSTOR" {
+            evidence.storage_id = Some(identity);
+        }
     }
 
     evidence.raw_fields = vec![
@@ -171,27 +261,50 @@ fn is_serial_part(part: &str) -> bool {
 fn collect_devices_from_path(
     category: &str,
     registry_path: &str,
-) -> io::Result<DeviceBranchReport> {
-    let mut devices = Vec::new();
-    let mut truncated = false;
+) -> io::Result<BranchScan<UsbDevice>> {
+    let mut scan = BranchScan::default();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let root_key = hklm.open_subkey_with_flags(registry_path, KEY_READ)?;
     let (device_types, device_types_truncated) =
         take_limited(root_key.enum_keys(), MAX_REGISTRY_CANDIDATES);
-    let mut candidate_count = device_types.len();
-    truncated |= device_types_truncated;
+    scan.candidate_count = device_types.len();
+    scan.truncated |= device_types_truncated;
 
     for device_type in device_types {
-        let device_type = device_type?;
-        let device_type_key = root_key.open_subkey_with_flags(&device_type, KEY_READ)?;
-        let remaining = MAX_REGISTRY_CANDIDATES.saturating_sub(candidate_count);
+        let device_type = match device_type {
+            Ok(device_type) => device_type,
+            Err(error) => {
+                scan.record_error(error);
+                continue;
+            }
+        };
+        let device_type_key = match root_key.open_subkey_with_flags(&device_type, KEY_READ) {
+            Ok(key) => key,
+            Err(error) => {
+                scan.record_error(error);
+                continue;
+            }
+        };
+        let remaining = MAX_REGISTRY_CANDIDATES.saturating_sub(scan.candidate_count);
         let (serials, has_more) = take_limited(device_type_key.enum_keys(), remaining);
-        candidate_count += serials.len();
+        scan.candidate_count += serials.len();
 
         for serial in serials {
-            let serial = serial?;
-            let serial_key = device_type_key.open_subkey_with_flags(&serial, KEY_READ)?;
-            devices.push(UsbDevice::from_registry(
+            let serial = match serial {
+                Ok(serial) => serial,
+                Err(error) => {
+                    scan.record_error(error);
+                    continue;
+                }
+            };
+            let serial_key = match device_type_key.open_subkey_with_flags(&serial, KEY_READ) {
+                Ok(key) => key,
+                Err(error) => {
+                    scan.record_error(error);
+                    continue;
+                }
+            };
+            scan.records.push(UsbDevice::from_registry(
                 category.to_owned(),
                 device_type.clone(),
                 serial,
@@ -199,12 +312,12 @@ fn collect_devices_from_path(
             ));
         }
         if has_more {
-            truncated = true;
+            scan.truncated = true;
             break;
         }
     }
 
-    Ok(DeviceBranchReport { devices, truncated })
+    Ok(scan)
 }
 
 /// 读取全部注册表 USB 分支并生成统一证据。
@@ -213,17 +326,19 @@ pub fn collect_registry_evidence() -> RegistryEvidenceReport {
 
     for (source_name, category, path) in DEVICE_BRANCHES {
         match collect_devices_from_path(category, path) {
-            Ok(branch) => {
-                report
-                    .evidence
-                    .extend(branch.devices.iter().map(device_to_evidence));
-                report.sources.push(success_status(
-                    source_name,
-                    path,
-                    branch.devices.len(),
-                    branch.truncated,
-                ));
-                report.devices.extend(branch.devices);
+            Ok(scan) => {
+                let branch = if path.ends_with("USBSTOR") {
+                    "USBSTOR"
+                } else {
+                    "USB"
+                };
+                report.evidence.extend(
+                    scan.records
+                        .iter()
+                        .map(|device| device_to_evidence_for_branch(device, branch)),
+                );
+                report.sources.push(scan.source_status(source_name, path));
+                report.devices.extend(scan.records);
             }
             Err(error) => report.sources.push(error_status(source_name, path, &error)),
         }
@@ -231,26 +346,9 @@ pub fn collect_registry_evidence() -> RegistryEvidenceReport {
 
     for (source_name, path) in IDENTITY_BRANCHES {
         match collect_identity_branch(source_name, path) {
-            Ok(branch) => {
-                report.sources.push(success_status(
-                    source_name,
-                    path,
-                    branch.evidence.len(),
-                    branch.truncated,
-                ));
-                if let Some(status) = report.sources.last_mut() {
-                    status.detail = Some(format!(
-                        r"HKLM\{path}：检查 {} 个候选，生成 {} 条证据{}",
-                        branch.candidate_count,
-                        branch.evidence.len(),
-                        if branch.truncated {
-                            "（达到 50000 项上限）"
-                        } else {
-                            ""
-                        }
-                    ));
-                }
-                report.evidence.extend(branch.evidence);
+            Ok(scan) => {
+                report.sources.push(scan.source_status(source_name, path));
+                report.evidence.extend(scan.records);
             }
             Err(error) => report.sources.push(error_status(source_name, path, &error)),
         }
@@ -259,11 +357,24 @@ pub fn collect_registry_evidence() -> RegistryEvidenceReport {
     report
 }
 
-/// 保留旧调用方的合并语义；任一 USB/USBSTOR 分支失败仍返回错误。
+/// 保留旧 Result API；只有 USB 与 USBSTOR 两个根都打不开时才返回错误。
 pub fn collect_devices() -> io::Result<Vec<UsbDevice>> {
     let mut devices = Vec::new();
+    let mut successful_roots = 0usize;
+    let mut first_error = None;
     for (_, category, path) in DEVICE_BRANCHES {
-        devices.extend(collect_devices_from_path(category, path)?.devices);
+        match collect_devices_from_path(category, path) {
+            Ok(scan) => {
+                successful_roots += 1;
+                devices.extend(scan.records);
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    if successful_roots == 0 {
+        return Err(first_error.unwrap_or_else(|| io::Error::other("USB 注册表分支均读取失败")));
     }
     Ok(devices)
 }
@@ -272,32 +383,48 @@ pub fn collect_devices() -> io::Result<Vec<UsbDevice>> {
 fn collect_identity_branch(
     source_name: &'static str,
     registry_path: &'static str,
-) -> io::Result<IdentityBranchReport> {
+) -> io::Result<BranchScan<UsbEvidenceRecord>> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let root = hklm.open_subkey_with_flags(registry_path, KEY_READ)?;
     let mut stack = vec![String::new()];
-    let mut evidence = Vec::new();
-    let mut candidate_count = 0usize;
-    let mut truncated = false;
+    let mut scan = BranchScan::default();
 
     while let Some(relative_path) = stack.pop() {
         let opened = if relative_path.is_empty() {
             None
         } else {
-            Some(root.open_subkey_with_flags(&relative_path, KEY_READ)?)
+            match root.open_subkey_with_flags(&relative_path, KEY_READ) {
+                Ok(key) => Some(key),
+                Err(error) => {
+                    scan.record_error(error);
+                    continue;
+                }
+            }
         };
         let key = opened.as_ref().unwrap_or(&root);
 
-        let remaining = MAX_REGISTRY_CANDIDATES.saturating_sub(candidate_count);
+        let remaining = MAX_REGISTRY_CANDIDATES.saturating_sub(scan.candidate_count);
         let (values, values_truncated) = take_limited(key.enum_values(), remaining);
-        candidate_count += values.len();
+        scan.candidate_count += values.len();
         for value in values {
-            let (value_name, data) = value?;
+            let (value_name, data) = match value {
+                Ok(value) => value,
+                Err(error) => {
+                    scan.record_error(error);
+                    continue;
+                }
+            };
             if matches!(data.vtype, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ) {
-                let identity = String::from_reg_value(&data)?;
+                let identity = match String::from_reg_value(&data) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        scan.record_error(error);
+                        continue;
+                    }
+                };
                 if is_usb_registry_identity(&identity) {
                     let locator = registry_locator(registry_path, &relative_path);
-                    evidence.push(identity_to_evidence(
+                    scan.records.push(identity_to_evidence(
                         &identity,
                         source_name,
                         &locator,
@@ -307,15 +434,21 @@ fn collect_identity_branch(
             }
         }
         if values_truncated {
-            truncated = true;
+            scan.truncated = true;
             break;
         }
 
-        let remaining = MAX_REGISTRY_CANDIDATES.saturating_sub(candidate_count);
+        let remaining = MAX_REGISTRY_CANDIDATES.saturating_sub(scan.candidate_count);
         let (children, children_truncated) = take_limited(key.enum_keys(), remaining);
-        candidate_count += children.len();
+        scan.candidate_count += children.len();
         for child in children {
-            let child = child?;
+            let child = match child {
+                Ok(child) => child,
+                Err(error) => {
+                    scan.record_error(error);
+                    continue;
+                }
+            };
             let child_path = if relative_path.is_empty() {
                 child.clone()
             } else {
@@ -327,7 +460,7 @@ fn collect_identity_branch(
             if child_identity || path_first_becomes_usb {
                 let locator = registry_locator(registry_path, &child_path);
                 let identity = if child_identity { &child } else { &child_path };
-                evidence.push(identity_to_evidence(
+                scan.records.push(identity_to_evidence(
                     identity,
                     source_name,
                     &locator,
@@ -337,16 +470,12 @@ fn collect_identity_branch(
             stack.push(child_path);
         }
         if children_truncated {
-            truncated = true;
+            scan.truncated = true;
             break;
         }
     }
 
-    Ok(IdentityBranchReport {
-        evidence,
-        truncated,
-        candidate_count,
-    })
+    Ok(scan)
 }
 
 fn identity_to_evidence(
@@ -391,28 +520,6 @@ fn registry_locator(registry_path: &str, relative_path: &str) -> String {
     }
 }
 
-fn success_status(name: &'static str, path: &str, count: usize, truncated: bool) -> SourceStatus {
-    SourceStatus {
-        name,
-        state: if truncated {
-            SourceState::Truncated
-        } else if count == 0 {
-            SourceState::Empty
-        } else {
-            SourceState::Available
-        },
-        detail: Some(format!(
-            r"HKLM\{path}：{} 条{}",
-            count,
-            if truncated {
-                "（达到 50000 项上限）"
-            } else {
-                ""
-            }
-        )),
-    }
-}
-
 fn error_status(name: &'static str, path: &str, error: &io::Error) -> SourceStatus {
     let mut status = SourceStatus::from_io_error(name, error);
     status.detail = Some(format!(r"HKLM\{path}：{error}"));
@@ -421,7 +528,35 @@ fn error_status(name: &'static str, path: &str, error: &io::Error) -> SourceStat
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_serial_from_identity, take_limited};
+    use super::{
+        BranchScan, device_to_evidence_for_branch, extract_serial_from_identity, take_limited,
+    };
+    use crate::app::SourceState;
+    use crate::device::UsbDevice;
+    use crate::usb::model::{EvidenceAction, UsbEvidenceRecord};
+    use std::io;
+
+    fn evidence() -> UsbEvidenceRecord {
+        UsbEvidenceRecord::new(EvidenceAction::Seen, None, "测试", "测试")
+    }
+
+    #[test]
+    fn known_usb_branch_keeps_an_accurate_locator_without_faking_identity() {
+        let device = UsbDevice::from_parts_for_evidence(
+            "ROOT_HUB30".to_string(),
+            "ROOT".to_string(),
+            Some("USB Root Hub".to_string()),
+        );
+
+        let evidence = device_to_evidence_for_branch(&device, "USB");
+
+        assert_eq!(
+            evidence.source_locator,
+            r"HKLM\SYSTEM\CurrentControlSet\Enum\USB\ROOT_HUB30\ROOT"
+        );
+        assert_eq!(evidence.device_instance, None);
+        assert_eq!(evidence.storage_id, None);
+    }
 
     #[test]
     fn exact_limit_is_not_truncated() {
@@ -446,6 +581,38 @@ mod tests {
                 r"##?#USBSTOR#Disk&Ven_SanDisk&Prod_Ultra#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}"
             ),
             None
+        );
+    }
+
+    #[test]
+    fn partial_permission_error_keeps_records_and_reports_access_denied() {
+        let mut scan = BranchScan::default();
+        scan.records.extend([evidence(), evidence()]);
+        scan.record_error(io::Error::from(io::ErrorKind::PermissionDenied));
+
+        let status = scan.source_status("测试分支", r"SYSTEM\Test");
+
+        assert_eq!(scan.records.len(), 2);
+        assert_eq!(status.state, SourceState::AccessDenied);
+        assert!(status.detail.as_deref().is_some_and(|detail| {
+            detail.contains("已保留 2 条") && detail.contains("部分节点失败")
+        }));
+    }
+
+    #[test]
+    fn truncation_takes_precedence_over_node_errors() {
+        let mut scan = BranchScan::<UsbEvidenceRecord>::default();
+        scan.truncated = true;
+        scan.record_error(io::Error::other("损坏节点"));
+
+        let status = scan.source_status("测试分支", r"SYSTEM\Test");
+
+        assert_eq!(status.state, SourceState::Truncated);
+        assert!(
+            status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("结果未完整"))
         );
     }
 }

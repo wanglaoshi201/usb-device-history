@@ -27,7 +27,7 @@ fn converts_registry_inventory_without_inventing_time() {
     assert_eq!(evidence.source_name, "USB 设备注册表库存");
     assert_eq!(
         evidence.source_locator,
-        r"HKLM\SYSTEM\CurrentControlSet\Enum\USB、USBSTOR"
+        r"HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_0781&PID_5591\SERIAL-A"
     );
     for field in ["设备名称", "设备类别", "厂商", "注册表设备类型"] {
         assert!(
@@ -35,6 +35,27 @@ fn converts_registry_inventory_without_inventing_time() {
             "缺少原始字段：{field}"
         );
     }
+}
+
+#[test]
+fn converts_usbstor_inventory_without_faking_a_usb_instance() {
+    let device = UsbDevice::from_parts_for_evidence(
+        "Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00".to_string(),
+        "SERIAL-A".to_string(),
+        Some("SanDisk Ultra".to_string()),
+    );
+
+    let evidence = device_to_evidence(&device);
+
+    assert_eq!(evidence.device_instance, None);
+    assert_eq!(
+        evidence.storage_id.as_deref(),
+        Some(r"USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\SERIAL-A")
+    );
+    assert_eq!(
+        evidence.source_locator,
+        r"HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\SERIAL-A"
+    );
 }
 
 #[test]
