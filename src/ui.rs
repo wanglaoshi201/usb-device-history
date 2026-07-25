@@ -659,7 +659,16 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     for (index, button) in state.nav_buttons.iter().enumerate() {
         let _ = unsafe { MoveWindow(*button, 12, 24 + index as i32 * 44, 145, 34, true) };
     }
-    let _ = unsafe { MoveWindow(state.title, content_x, 20, content_width - 250, 32, true) };
+    let _ = unsafe {
+        MoveWindow(
+            state.title,
+            content_x,
+            20,
+            title_width(content_width),
+            32,
+            true,
+        )
+    };
     let _ = unsafe { MoveWindow(state.refresh, width - 135, 18, 115, 32, true) };
     let _ = unsafe { MoveWindow(state.admin_rescan, width - 335, 18, 190, 32, true) };
     let _ = unsafe { MoveWindow(state.filter_labels[0], content_x, 63, 42, 24, true) };
@@ -735,6 +744,11 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
             )
         };
     }
+}
+
+/// 标题始终在管理员按钮左侧保留 10 像素；按钮隐藏时沿用该安全宽度，避免切换权限状态抖动。
+fn title_width(content_width: i32) -> i32 {
+    (content_width - 325).max(80)
 }
 
 /// 只有用户主动点击后才通过 UAC 启动同一程序；原窗口和数据不会被修改。
@@ -814,4 +828,21 @@ fn set_text(control: HWND, value: &str) -> Result<()> {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_width;
+
+    #[test]
+    fn title_reserves_a_gap_before_admin_button_at_supported_widths() {
+        for client_width in [800, 1024] {
+            let content_x = 190;
+            let content_width = client_width - content_x - 20;
+            let title_right = content_x + title_width(content_width);
+            let admin_left = client_width - 335;
+
+            assert!(title_right <= admin_left - 10);
+        }
+    }
 }

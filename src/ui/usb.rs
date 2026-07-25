@@ -93,7 +93,7 @@ fn sort_indices(
                     .map(|item| item.evidence_ids.len()),
                 ascending,
             ),
-            (UsbView::Timeline | UsbView::Unmatched, 0) => compare_optional(
+            (UsbView::Timeline, 0) => compare_optional(
                 report
                     .timeline
                     .get(*left)
@@ -111,6 +111,43 @@ fn sort_indices(
                 visible_text(report, view, *right, column).map(|value| value.to_lowercase()),
                 ascending,
             ),
+        };
+        order.then_with(|| left.cmp(right))
+    });
+}
+
+/// 未匹配视图按计划保留 `u64` 时间线索引；转换失败或越界项固定排在末尾。
+fn sort_unmatched_indices(
+    indices: &mut [u64],
+    column: usize,
+    ascending: bool,
+    report: &UsbDeepReport,
+) {
+    indices.sort_by(|left, right| {
+        let left_index = usize::try_from(*left).ok();
+        let right_index = usize::try_from(*right).ok();
+        let order = if column == 0 {
+            compare_optional(
+                left_index
+                    .and_then(|index| report.timeline.get(index))
+                    .and_then(|event| evidence_for_event(report, event))
+                    .and_then(|record| record.time),
+                right_index
+                    .and_then(|index| report.timeline.get(index))
+                    .and_then(|event| evidence_for_event(report, event))
+                    .and_then(|record| record.time),
+                ascending,
+            )
+        } else {
+            compare_optional(
+                left_index
+                    .and_then(|index| visible_text(report, UsbView::Unmatched, index, column))
+                    .map(|value| value.to_lowercase()),
+                right_index
+                    .and_then(|index| visible_text(report, UsbView::Unmatched, index, column))
+                    .map(|value| value.to_lowercase()),
+                ascending,
+            )
         };
         order.then_with(|| left.cmp(right))
     });
@@ -180,7 +217,8 @@ fn evidence_for_event<'a>(
     event
         .evidence_id
         .checked_sub(1)
-        .and_then(|index| report.evidence.get(index as usize))
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| report.evidence.get(index))
         .filter(|record| record.id == event.evidence_id)
         .or_else(|| {
             report
@@ -202,7 +240,7 @@ pub(super) struct UsbControls {
     pub confidence_filter: HWND,
     pub profile_indices: RefCell<Vec<usize>>,
     pub timeline_indices: RefCell<Vec<usize>>,
-    pub unmatched_indices: RefCell<Vec<usize>>,
+    pub unmatched_indices: RefCell<Vec<u64>>,
     pub view: UsbView,
     filter: UsbDeepFilter,
     sort_view: Option<UsbView>,
@@ -466,7 +504,13 @@ pub(super) unsafe fn render(state: &WindowState) {
 
     *state.usb.profile_indices.borrow_mut() = state.usb.filter.profile_indices(&report.deep);
     *state.usb.timeline_indices.borrow_mut() = state.usb.filter.timeline_indices(&report.deep);
-    *state.usb.unmatched_indices.borrow_mut() = state.usb.filter.unmatched_indices(&report.deep);
+    *state.usb.unmatched_indices.borrow_mut() = state
+        .usb
+        .filter
+        .unmatched_indices(&report.deep)
+        .into_iter()
+        .filter_map(|index| u64::try_from(index).ok())
+        .collect();
 
     if let Some(view) = state.usb.sort_view {
         unsafe { sort_view_indices(&state.usb, view, &report.deep) };
@@ -588,11 +632,13 @@ unsafe fn provide_cell_text(state: &WindowState, lparam: LPARAM) {
     if display.item.iItem < 0 || display.item.iSubItem < 0 {
         return;
     }
-    let Some(value) = cell_text(
-        state,
-        display.item.iItem as usize,
-        display.item.iSubItem as usize,
+    let (Ok(row), Ok(column)) = (
+        usize::try_from(display.item.iItem),
+        usize::try_from(display.item.iSubItem),
     ) else {
+        return;
+    };
+    let Some(value) = cell_text(state, row, column) else {
         return;
     };
     unsafe { copy_to_list_buffer(&display.item, &value) };
@@ -603,7 +649,11 @@ fn cell_text(state: &WindowState, row: usize, column: usize) -> Option<String> {
     let index = match state.usb.view {
         UsbView::Profiles => *state.usb.profile_indices.borrow().get(row)?,
         UsbView::Timeline => *state.usb.timeline_indices.borrow().get(row)?,
-        UsbView::Unmatched => *state.usb.unmatched_indices.borrow().get(row)?,
+        UsbView::Unmatched => unmatched_index_at(
+            &state.usb.unmatched_indices.borrow(),
+            row,
+            report.timeline.len(),
+        )?,
     };
     visible_text(report, state.usb.view, index, column)
 }
@@ -613,7 +663,9 @@ unsafe fn handle_column_click(state: &mut WindowState, lparam: LPARAM) {
     if notification.iSubItem < 0 {
         return;
     }
-    let column = notification.iSubItem as usize;
+    let Ok(column) = usize::try_from(notification.iSubItem) else {
+        return;
+    };
     let column_count = match state.usb.view {
         UsbView::Profiles => PROFILE_COLUMNS.len(),
         UsbView::Timeline => TIMELINE_COLUMNS.len(),
@@ -636,13 +688,13 @@ unsafe fn handle_column_click(state: &mut WindowState, lparam: LPARAM) {
         sort_view_indices(&state.usb, state.usb.view, &report.deep);
         clear_selection(state.usb.list);
         show_overview(state, report);
-        if state.usb.visible_count() > 0 {
-            SendMessageW(
-                state.usb.list,
-                LVM_REDRAWITEMS,
-                WPARAM(0),
-                LPARAM((state.usb.visible_count() - 1) as isize),
-            );
+        if let Some(last) = state
+            .usb
+            .visible_count()
+            .checked_sub(1)
+            .and_then(|index| isize::try_from(index).ok())
+        {
+            SendMessageW(state.usb.list, LVM_REDRAWITEMS, WPARAM(0), LPARAM(last));
         }
     }
 }
@@ -663,9 +715,8 @@ unsafe fn sort_view_indices(controls: &UsbControls, view: UsbView, report: &UsbD
             controls.sort_ascending,
             report,
         ),
-        UsbView::Unmatched => sort_indices(
+        UsbView::Unmatched => sort_unmatched_indices(
             &mut controls.unmatched_indices.borrow_mut(),
-            view,
             controls.sort_column,
             controls.sort_ascending,
             report,
@@ -678,7 +729,10 @@ unsafe fn handle_item_changed(state: &WindowState, lparam: LPARAM) {
     if notification.iItem < 0 || notification.uNewState & LVIS_SELECTED.0 == 0 {
         return;
     }
-    if let Some(text) = selected_details(state, notification.iItem as usize) {
+    let Ok(row) = usize::try_from(notification.iItem) else {
+        return;
+    };
+    if let Some(text) = selected_details(state, row) {
         let _ = set_text(state.details, &text);
     }
 }
@@ -698,12 +752,22 @@ fn selected_details(state: &WindowState, row: usize) -> Option<String> {
             Some(event_details(evidence, event, false))
         }
         UsbView::Unmatched => {
-            let index = *state.usb.unmatched_indices.borrow().get(row)?;
+            let index = unmatched_index_at(
+                &state.usb.unmatched_indices.borrow(),
+                row,
+                report.timeline.len(),
+            )?;
             let event = report.timeline.get(index)?;
             let evidence = evidence_for_event(report, event)?;
             Some(event_details(evidence, event, true))
         }
     }
+}
+
+/// 从虚拟列表行安全恢复时间线索引；空行、平台宽度溢出和报告越界均返回 `None`。
+fn unmatched_index_at(indices: &[u64], row: usize, timeline_len: usize) -> Option<usize> {
+    let index = usize::try_from(*indices.get(row)?).ok()?;
+    (index < timeline_len).then_some(index)
 }
 
 fn profile_details(profile: &UsbDeviceProfile, report: &UsbDeepReport) -> String {
@@ -858,7 +922,9 @@ mod tests {
         UsbEvidenceRecord, UsbTimelineEvent,
     };
 
-    use super::{UsbView, paired_duration_text, sort_indices};
+    use super::{
+        UsbView, paired_duration_text, sort_indices, sort_unmatched_indices, unmatched_index_at,
+    };
 
     fn profile(id: usize, name: &str, evidence_count: usize) -> UsbDeviceProfile {
         UsbDeviceProfile {
@@ -968,10 +1034,28 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let mut indices = vec![0, 1];
+        let mut indices = vec![0_u64, 1];
 
-        sort_indices(&mut indices, UsbView::Unmatched, 4, true, &report);
+        sort_unmatched_indices(&mut indices, 4, true, &report);
         assert_eq!(indices, vec![1, 0]);
+
+        let mut empty = Vec::new();
+        sort_unmatched_indices(&mut empty, 4, true, &report);
+        assert!(empty.is_empty());
+
+        let mut out_of_bounds = vec![u64::MAX, 1];
+        sort_unmatched_indices(&mut out_of_bounds, 4, true, &report);
+        assert_eq!(out_of_bounds, vec![1, u64::MAX]);
+
+        assert_eq!(
+            unmatched_index_at(&indices, 0, report.timeline.len()),
+            Some(1)
+        );
+        assert_eq!(unmatched_index_at(&empty, 0, report.timeline.len()), None);
+        assert_eq!(
+            unmatched_index_at(&out_of_bounds, 1, report.timeline.len()),
+            None
+        );
     }
 
     #[test]
