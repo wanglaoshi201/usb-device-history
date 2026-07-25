@@ -1,0 +1,20 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-PnP" Guid="{9c205a39-1250-487d-abd7-e831c6290539}"/>
+    <EventID>219</EventID>
+    <Version>0</Version>
+    <Level>3</Level>
+    <Task>212</Task>
+    <TimeCreated SystemTime="2026-07-25T03:04:05Z"/>
+    <EventRecordID>21942</EventRecordID>
+    <Channel>System</Channel>
+  </System>
+  <EventData>
+    <Data Name="DriverNameLength">35</Data>
+    <Data Name="DriverName">USB\VID_0781&amp;PID_5591\SERIAL-219</Data>
+    <Data Name="Status">3221226341</Data>
+    <Data Name="FailureNameLength">14</Data>
+    <Data Name="FailureName">\Driver\WUDFRd</Data>
+    <Data Name="Version">0</Data>
+  </EventData>
+</Event>

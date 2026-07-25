@@ -1,0 +1,29 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-PnP" Guid="{9c205a39-1250-487d-abd7-e831c6290539}"/>
+    <EventID>400</EventID>
+    <Version>1</Version>
+    <Level>4</Level>
+    <Task>0</Task>
+    <TimeCreated SystemTime="2026-07-25T04:05:06Z"/>
+    <EventRecordID>40042</EventRecordID>
+    <Channel>Microsoft-Windows-Kernel-PnP/Configuration</Channel>
+  </System>
+  <EventData>
+    <Data Name="DeviceInstanceId">USB\VID_04A9&amp;PID_1176\SERIAL-400</Data>
+    <Data Name="DriverName">usbprint.inf</Data>
+    <Data Name="ClassGuid">{36fc9e60-c465-11cf-8056-444553540000}</Data>
+    <Data Name="DriverDate">06/21/2006</Data>
+    <Data Name="DriverVersion">10.0.26100.8875</Data>
+    <Data Name="DriverProvider">Microsoft</Data>
+    <Data Name="DriverInbox">true</Data>
+    <Data Name="DriverSection">USBPRINT_Inst.NT</Data>
+    <Data Name="DriverRank">0xff2005</Data>
+    <Data Name="MatchingDeviceId">USB\Class_07</Data>
+    <Data Name="OutrankedDrivers"></Data>
+    <Data Name="DeviceUpdated">false</Data>
+    <Data Name="Status">0x0</Data>
+    <Data Name="ParentDeviceInstanceId">USB\VID_04A9&amp;PID_1176\PARENT</Data>
+    <Data Name="DriverPackageId">usbprint.inf_amd64_example</Data>
+  </EventData>
+</Event>

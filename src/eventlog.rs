@@ -15,8 +15,24 @@ const ERROR_EVT_CHANNEL_NOT_FOUND: i32 = 15_007;
 const MAX_EVENTS_PER_CHANNEL: usize = 5_000;
 const DRIVER_CHANNEL: &str = "Microsoft-Windows-DriverFrameworks-UserMode/Operational";
 const SYSTEM_CHANNEL: &str = "System";
-const DRIVER_SOURCE: &str = "DriverFrameworks-UserMode USB 事件";
-const SYSTEM_SOURCE: &str = "System/Kernel-PnP USB 事件";
+const CONFIG_CHANNEL: &str = "Microsoft-Windows-Kernel-PnP/Configuration";
+const CHANNEL_QUERIES: [(&str, &str, &str); 3] = [
+    (
+        "DriverFrameworks-UserMode USB 事件",
+        DRIVER_CHANNEL,
+        "*[System/EventID=2003]",
+    ),
+    (
+        "System/Kernel-PnP 219 USB 事件",
+        SYSTEM_CHANNEL,
+        "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=219]]",
+    ),
+    (
+        "Kernel-PnP Configuration 400 USB 事件",
+        CONFIG_CHANNEL,
+        "*[System/EventID=400]",
+    ),
+];
 
 /// USB 安装事件读取结果；达到上限时保留已读数据并明确标记截断。
 pub struct InstallTimestampReport {
@@ -24,7 +40,7 @@ pub struct InstallTimestampReport {
     pub truncated: bool,
 }
 
-/// 两个 Windows 事件通道的独立扫描结果。
+/// 三个 Windows 事件通道的独立扫描结果。
 #[derive(Debug, Clone)]
 pub struct UsbEventScanReport {
     pub evidence: Vec<UsbEvidenceRecord>,
@@ -155,22 +171,20 @@ fn legacy_key(record: &UsbEvidenceRecord) -> Option<String> {
     }
 }
 
-/// 独立扫描 DriverFrameworks 与 System 通道；任一失败不阻断另一通道。
+/// 独立扫描三个事件通道；任一失败不阻断其他通道。
 pub fn collect_usb_event_evidence() -> UsbEventScanReport {
-    let driver = query_channel_evidence(DRIVER_CHANNEL, "*[System/EventID=2003]", DRIVER_SOURCE);
-    let system = query_channel_evidence(
-        SYSTEM_CHANNEL,
-        "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and (EventID=400 or EventID=219)]]",
-        SYSTEM_SOURCE,
-    );
-    let sources = vec![
-        driver.status(DRIVER_SOURCE, DRIVER_CHANNEL),
-        system.status(SYSTEM_SOURCE, SYSTEM_CHANNEL),
-    ];
-    let truncated = driver.truncated || system.truncated;
-    let mut evidence = Vec::with_capacity(driver.evidence.len() + system.evidence.len());
-    evidence.extend(driver.evidence);
-    evidence.extend(system.evidence);
+    let reports = CHANNEL_QUERIES
+        .map(|(source, channel, query)| query_channel_evidence(channel, query, source));
+    let sources = reports
+        .iter()
+        .zip(CHANNEL_QUERIES)
+        .map(|(report, (source, channel, _))| report.status(source, channel))
+        .collect();
+    let truncated = reports.iter().any(|report| report.truncated);
+    let evidence = reports
+        .into_iter()
+        .flat_map(|report| report.evidence)
+        .collect();
     UsbEventScanReport {
         evidence,
         sources,
@@ -288,25 +302,51 @@ pub fn parse_usb_event_xml(channel: &str, xml: &str) -> io::Result<Option<UsbEvi
         "InstancePath",
         "DevicePath",
     ];
-    let raw_identity = IDENTITY_FIELDS.iter().find_map(|wanted| {
-        data.iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
-            .map(|(_, value)| value.trim())
+    let driver_name_is_identity = provider
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("Microsoft-Windows-Kernel-PnP"))
+        && event_id
+            .as_deref()
+            .is_some_and(|value| value.trim() == "219");
+    let identity_values = data
+        .iter()
+        .filter_map(|(name, value)| {
+            (IDENTITY_FIELDS
+                .iter()
+                .any(|wanted| name.eq_ignore_ascii_case(wanted))
+                || (driver_name_is_identity && name.eq_ignore_ascii_case("DriverName")))
+            .then(|| value.trim())
             .filter(|value| !value.is_empty())
-    });
-    let identity = raw_identity.filter(|value| is_structured_usb_identity(value));
+        })
+        .collect::<Vec<_>>();
+    let mut identity = None;
+    let mut normalized_identity: Option<String> = None;
+    for &value in &identity_values {
+        if !is_structured_usb_identity(value) {
+            continue;
+        }
+        let normalized = value.to_ascii_uppercase();
+        if normalized_identity
+            .as_ref()
+            .is_some_and(|existing| existing != &normalized)
+        {
+            return Err(invalid_data("USB 事件包含冲突的设备实例"));
+        }
+        normalized_identity.get_or_insert(normalized);
+        identity.get_or_insert(value);
+    }
 
     if identity.is_none() {
-        // 明确的 PCI 等实例优先判为非 USB，不能被消息文本里的 “USB” 误导。
-        if let Some(raw_identity) = raw_identity {
-            return if contains_usb_marker(raw_identity) {
-                Err(invalid_data("USB 事件缺少可识别的设备实例"))
-            } else {
-                Ok(None)
-            };
-        }
-        let usb_hint = is_candidate_usb_event(channel, provider.as_deref(), event_id.as_deref())
-            || data.iter().any(|(_, value)| contains_usb_marker(value));
+        let usb_hint = if identity_values.is_empty() {
+            requires_usb_identity(channel, provider.as_deref(), event_id.as_deref())
+                || data
+                    .iter()
+                    .any(|(_, value)| contains_structured_usb_marker(value))
+        } else {
+            identity_values
+                .iter()
+                .any(|value| contains_usb_marker(value))
+        };
         return if usb_hint {
             Err(invalid_data("USB 事件缺少可识别的设备实例"))
         } else {
@@ -318,11 +358,7 @@ pub fn parse_usb_event_xml(channel: &str, xml: &str) -> io::Result<Option<UsbEvi
     let time = DateTime::parse_from_rfc3339(&original_time)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|_| invalid_data("USB 事件缺少有效 SystemTime"))?;
-    let action = data
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("Action"))
-        .map(|(_, value)| classify_action(value))
-        .unwrap_or(EvidenceAction::Seen);
+    let action = classify_actions(&data);
     let source_name = provider
         .as_deref()
         .filter(|value| !value.trim().is_empty())
@@ -428,23 +464,36 @@ fn is_structured_usb_identity(value: &str) -> bool {
     upper.starts_with(r"USB\") || upper.starts_with(r"USBSTOR\")
 }
 
-fn is_candidate_usb_event(channel: &str, provider: Option<&str>, event_id: Option<&str>) -> bool {
+fn requires_usb_identity(channel: &str, provider: Option<&str>, event_id: Option<&str>) -> bool {
     let provider = provider.unwrap_or_default();
     let event_id = event_id.unwrap_or_default().trim();
-    (event_id == "2003"
+    event_id == "2003"
         && (channel.eq_ignore_ascii_case(DRIVER_CHANNEL)
-            || provider.eq_ignore_ascii_case("Microsoft-Windows-DriverFrameworks-UserMode")))
-        || (matches!(event_id, "400" | "219")
-            && (channel.eq_ignore_ascii_case(SYSTEM_CHANNEL)
-                || provider.eq_ignore_ascii_case("Microsoft-Windows-Kernel-PnP")))
+            || provider.eq_ignore_ascii_case("Microsoft-Windows-DriverFrameworks-UserMode"))
 }
 
-fn classify_action(value: &str) -> EvidenceAction {
+fn classify_action_value(value: &str) -> EvidenceAction {
     match value.trim().to_ascii_uppercase().as_str() {
         "CONNECTED" | "ARRIVAL" => EvidenceAction::Connected,
         "DISCONNECTED" | "REMOVAL" => EvidenceAction::Disconnected,
         _ => EvidenceAction::Seen,
     }
+}
+
+/// 只有全部非空 Action 都明确且一致时才提升为连接或断开。
+fn classify_actions(data: &[(String, String)]) -> EvidenceAction {
+    let mut action = None;
+    for value in data
+        .iter()
+        .filter(|(name, value)| name.eq_ignore_ascii_case("Action") && !value.trim().is_empty())
+        .map(|(_, value)| classify_action_value(value))
+    {
+        if value == EvidenceAction::Seen || action.is_some_and(|existing| existing != value) {
+            return EvidenceAction::Seen;
+        }
+        action.get_or_insert(value);
+    }
+    action.unwrap_or(EvidenceAction::Seen)
 }
 
 /// 仅提取 Windows 事件 XML 的开始标签，不承担通用 XML 解析职责。
@@ -577,7 +626,8 @@ fn xml_unescape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChannelEvidenceReport, UsbEventScanReport, apply_batch_limit, legacy_report_from_scan,
+        CHANNEL_QUERIES, ChannelEvidenceReport, UsbEventScanReport, apply_batch_limit,
+        legacy_report_from_scan,
     };
     use crate::app::{SourceState, SourceStatus};
     use crate::usb::model::{EvidenceAction, UsbEvidenceRecord};
@@ -599,6 +649,30 @@ mod tests {
 
         assert_eq!(report.rejected, 1);
         assert_eq!(report.evidence.len(), 1);
+    }
+
+    #[test]
+    fn channel_queries_match_real_windows_event_locations() {
+        assert_eq!(
+            CHANNEL_QUERIES,
+            [
+                (
+                    "DriverFrameworks-UserMode USB 事件",
+                    "Microsoft-Windows-DriverFrameworks-UserMode/Operational",
+                    "*[System/EventID=2003]",
+                ),
+                (
+                    "System/Kernel-PnP 219 USB 事件",
+                    "System",
+                    "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and EventID=219]]",
+                ),
+                (
+                    "Kernel-PnP Configuration 400 USB 事件",
+                    "Microsoft-Windows-Kernel-PnP/Configuration",
+                    "*[System/EventID=400]",
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -641,7 +715,8 @@ mod tests {
             evidence: Vec::new(),
             sources: vec![
                 status,
-                SourceStatus::new("另一事件日志", SourceState::Empty),
+                SourceStatus::new("第二事件日志", SourceState::Empty),
+                SourceStatus::new("第三事件日志", SourceState::Empty),
             ],
             truncated: true,
         })
