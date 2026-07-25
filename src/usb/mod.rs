@@ -175,21 +175,22 @@ fn status_from_count(name: &'static str, count: usize) -> SourceStatus {
 }
 
 /// 从已经读取的 SetupAPI 证据恢复旧设备页使用的安装时间键，不再次打开日志文件。
-fn setupapi_install_times(evidence: &[UsbEvidenceRecord]) -> HashMap<String, DateTime<Utc>> {
-    let mut timestamps = HashMap::new();
+pub fn setupapi_install_times(evidence: &[UsbEvidenceRecord]) -> HashMap<String, DateTime<Utc>> {
+    let mut timestamps: HashMap<String, DateTime<Utc>> = HashMap::new();
     for record in evidence {
         if record.source_name != "SetupAPI 设备安装日志" {
             continue;
         }
         if let (Some(instance), Some(time)) = (record.device_instance.as_deref(), record.time) {
             let normalized = instance.to_ascii_uppercase();
-            timestamps.insert(
-                normalized
-                    .strip_prefix(r"USB\")
-                    .unwrap_or(&normalized)
-                    .to_string(),
-                time,
-            );
+            let key = normalized
+                .strip_prefix(r"USB\")
+                .unwrap_or(&normalized)
+                .to_string();
+            timestamps
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).max(time))
+                .or_insert(time);
         }
     }
     timestamps

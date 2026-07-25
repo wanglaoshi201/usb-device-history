@@ -9,6 +9,15 @@ use crate::usb::model::UsbDeepReport;
 pub enum ScanMessage {
     Progress(&'static str),
     Complete(ScanReport),
+    Failed(&'static str),
+}
+
+/// 把扫描线程的正常返回或 panic 统一转换为一个且仅一个终止消息。
+pub fn scan_message_from_result(result: std::thread::Result<ScanReport>) -> ScanMessage {
+    match result {
+        Ok(report) => ScanMessage::Complete(report),
+        Err(_) => ScanMessage::Failed("扫描线程异常中止，未生成完整报告。"),
+    }
 }
 
 /// 单个数据源本次扫描的可用状态。

@@ -1,8 +1,12 @@
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use usb_device_history::app::{SourceState, SourceStatus};
+use chrono::{TimeZone, Utc};
+use usb_device_history::ScanReport;
+use usb_device_history::app::{ScanMessage, SourceState, SourceStatus, scan_message_from_result};
 use usb_device_history::usb::model::{EvidenceAction, UsbEvidenceRecord};
-use usb_device_history::usb::{USB_SCAN_STAGES, assemble_evidence};
+use usb_device_history::usb::{USB_SCAN_STAGES, assemble_evidence, setupapi_install_times};
 
 fn identified(source: &'static str, serial: &str) -> UsbEvidenceRecord {
     UsbEvidenceRecord::new(EvidenceAction::Seen, None, source, source)
@@ -82,4 +86,49 @@ fn exposes_the_exact_usb_progress_sequence() {
             "正在关联 USB 证据……",
         ]
     );
+}
+
+#[test]
+fn setupapi_install_time_keeps_the_latest_value_in_any_input_order() {
+    let older = Utc.with_ymd_and_hms(2025, 1, 2, 3, 4, 5).unwrap();
+    let newer = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+    let record = |time| {
+        UsbEvidenceRecord::new(
+            EvidenceAction::Installed,
+            Some(time),
+            "SetupAPI 设备安装日志",
+            r"C:\Windows\INF\setupapi.dev.log",
+        )
+        .with_device_instance(r"usb\vid_0781&pid_5591\serial-a")
+    };
+
+    for records in [
+        vec![record(newer), record(older)],
+        vec![record(older), record(newer)],
+    ] {
+        assert_eq!(
+            setupapi_install_times(&records)
+                .get(r"VID_0781&PID_5591\SERIAL-A")
+                .copied(),
+            Some(newer)
+        );
+    }
+}
+
+#[test]
+fn panicked_scan_becomes_a_terminal_failure_message() {
+    struct PanicPayload(Arc<AtomicBool>);
+    impl Drop for PanicPayload {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    let panic: std::thread::Result<ScanReport> = Err(Box::new(PanicPayload(dropped.clone())));
+
+    assert!(matches!(
+        scan_message_from_result(panic),
+        ScanMessage::Failed("扫描线程异常中止，未生成完整报告。")
+    ));
+    assert!(dropped.load(Ordering::SeqCst));
 }

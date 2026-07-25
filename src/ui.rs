@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -13,7 +14,7 @@ use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
-use crate::app::ScanMessage;
+use crate::app::{ScanMessage, scan_message_from_result};
 use crate::filter::HistoryFilter;
 use crate::presentation::{
     browser_scan_summary, network_scan_summary, source_status_text, usb_scan_summary,
@@ -182,15 +183,23 @@ unsafe extern "system" fn window_proc(
         }
         WM_SCAN_COMPLETE => {
             if let Some(state) = unsafe { window_state(window) } {
-                if let Ok(ScanMessage::Complete(mut report)) = state.receiver.try_recv() {
-                    report
-                        .usb
-                        .devices
-                        .sort_by(|left, right| right.install_time.cmp(&left.install_time));
-                    state.scanning = false;
-                    let _ = unsafe { EnableWindow(state.refresh, true) };
-                    state.report = Some(report);
-                    unsafe { show_page(window, state, state.page) };
+                match state.receiver.try_recv() {
+                    Ok(ScanMessage::Complete(mut report)) => {
+                        report
+                            .usb
+                            .devices
+                            .sort_by(|left, right| right.install_time.cmp(&left.install_time));
+                        state.scanning = false;
+                        let _ = unsafe { EnableWindow(state.refresh, true) };
+                        state.report = Some(report);
+                        unsafe { show_page(window, state, state.page) };
+                    }
+                    Ok(ScanMessage::Failed(message)) => {
+                        state.scanning = false;
+                        let _ = unsafe { EnableWindow(state.refresh, true) };
+                        let _ = set_text(state.status, message);
+                    }
+                    _ => {}
                 }
             }
             LRESULT(0)
@@ -468,13 +477,15 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     let include_all_users = state.include_all_users;
 
     thread::spawn(move || {
-        let report = crate::collect_scan_report_with_options(include_all_users, |progress| {
-            let window = HWND(window_handle as *mut c_void);
-            if sender.send(ScanMessage::Progress(progress)).is_ok() {
-                let _ = unsafe { PostMessageW(window, WM_SCAN_PROGRESS, WPARAM(0), LPARAM(0)) };
-            }
-        });
-        if sender.send(ScanMessage::Complete(report)).is_ok() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            crate::collect_scan_report_with_options(include_all_users, |progress| {
+                let window = HWND(window_handle as *mut c_void);
+                if sender.send(ScanMessage::Progress(progress)).is_ok() {
+                    let _ = unsafe { PostMessageW(window, WM_SCAN_PROGRESS, WPARAM(0), LPARAM(0)) };
+                }
+            })
+        }));
+        if sender.send(scan_message_from_result(result)).is_ok() {
             let window = HWND(window_handle as *mut c_void);
             let _ = unsafe { PostMessageW(window, WM_SCAN_COMPLETE, WPARAM(0), LPARAM(0)) };
         }
