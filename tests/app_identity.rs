@@ -90,6 +90,49 @@ fn svg_is_text_free_and_uses_the_identity_palette() {
     assert!(Path::new("assets/app-icon.svg").is_file());
 }
 
+#[test]
+fn about_module_is_the_single_source_of_release_information() {
+    let about = read_text("src/ui/about.rs");
+    let ui = read_text("src/ui.rs");
+
+    for declaration in [
+        r#"APP_NAME: &str = "本机历史记录查看器""#,
+        r#"APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"))"#,
+        r#"APP_AUTHOR: &str = "王森""#,
+        r#"APP_UPDATED: &str = "2026-07-25""#,
+    ] {
+        assert!(
+            about.contains(declaration),
+            "缺少统一应用信息：{declaration}"
+        );
+    }
+    assert!(
+        ui.contains("about::window_title()"),
+        "窗口标题必须复用 about 模块的应用信息"
+    );
+}
+
+#[test]
+fn about_text_covers_features_read_only_principle_and_evidence_limits() {
+    let about = read_text("src/ui/about.rs");
+
+    for expected in [
+        "USB 设备痕迹",
+        "证据时间线",
+        "有线与无线网络记录",
+        "IE、Chrome、Edge、Firefox",
+        "搜索与筛选",
+        "只读",
+        "Windows 原生日志、注册表和浏览器数据库",
+        "证据可能不完整",
+        "未连通点击不一定产生可恢复浏览历史",
+        "Windows 7 x86/x64 已完成编译和 PE 静态检查",
+        "未宣称 Windows 7 真机运行验证",
+    ] {
+        assert!(about.contains(expected), "关于页缺少说明：{expected}");
+    }
+}
+
 #[cfg(windows)]
 mod windows_binary {
     use std::{ffi::c_void, ptr, slice};

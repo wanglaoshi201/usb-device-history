@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::SS_ICON;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
@@ -25,6 +26,7 @@ use crate::presentation::{
 };
 use crate::{ScanReport, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
+mod about;
 mod tables;
 #[allow(dead_code)]
 mod theme;
@@ -42,6 +44,7 @@ const ID_NAV_USB: i32 = 101;
 const ID_NAV_NETWORK: i32 = 102;
 const ID_NAV_BROWSER: i32 = 103;
 const ID_NAV_SOURCES: i32 = 104;
+const ID_NAV_ABOUT: i32 = 105;
 const ID_REFRESH: i32 = 200;
 const ID_ADMIN_RESCAN: i32 = 201;
 const ID_APPLY_FILTER: i32 = 202;
@@ -77,6 +80,7 @@ impl UiRect {
 struct UiLayout {
     sidebar: UiRect,
     nav_buttons: [UiRect; 6],
+    header_icon: UiRect,
     title: UiRect,
     admin_rescan: UiRect,
     refresh: UiRect,
@@ -99,6 +103,8 @@ struct UiLayout {
     history_details: UiRect,
     source_details: UiRect,
     placeholder: UiRect,
+    about_icon: UiRect,
+    about_text: UiRect,
     status: UiRect,
 }
 
@@ -170,8 +176,9 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         scale(200),
         button_height,
     );
+    let header_icon = rect(content_left, header_top + scale(2), scale(32), scale(32));
     let title = UiRect {
-        left: content_left,
+        left: header_icon.right + scale(12),
         top: header_top,
         right: (admin_rescan.left - margin).max(content_left + 1),
         bottom: header_top + scale(40),
@@ -287,10 +294,18 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         right: content_right,
         bottom: details_bottom,
     };
+    let about_icon = rect(content_left, common_top, scale(96), scale(96));
+    let about_text = UiRect {
+        left: about_icon.right + scale(24),
+        top: common_top,
+        right: content_right,
+        bottom: details_bottom,
+    };
 
     UiLayout {
         sidebar,
         nav_buttons,
+        header_icon,
         title,
         admin_rescan,
         refresh,
@@ -313,6 +328,8 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         history_details,
         source_details,
         placeholder: source_details,
+        about_icon,
+        about_text,
         status,
     }
 }
@@ -324,6 +341,7 @@ enum Page {
     Network,
     Browser,
     Sources,
+    About,
 }
 
 /// 主窗口持有的少量控件状态；采集任务通过标准库通道返回，避免阻塞消息循环。
@@ -331,12 +349,16 @@ struct WindowState {
     // 子窗口随父窗口先销毁，随后 `WindowState` 才释放其独占的 GDI 字体和画刷。
     theme: ThemeResources,
     page: Page,
+    header_icon: HWND,
     title: HWND,
     list: HWND,
     browser_list: HWND,
     usb: usb::UsbControls,
     details: HWND,
     placeholder: HWND,
+    about_icon: HWND,
+    about_text: HWND,
+    about_icon_loaded: bool,
     status: HWND,
     refresh: HWND,
     admin_rescan: HWND,
@@ -346,7 +368,7 @@ struct WindowState {
     apply_filter: HWND,
     clear_filter: HWND,
     filter_labels: [HWND; 3],
-    nav_buttons: [HWND; 5],
+    nav_buttons: [HWND; 6],
     sender: Sender<ScanMessage>,
     receiver: Receiver<ScanMessage>,
     report: Option<ScanReport>,
@@ -357,6 +379,16 @@ struct WindowState {
     sort_ascending: bool,
     scanning: bool,
     include_all_users: bool,
+}
+
+/// 资源 ID 1 由 build.rs 嵌入；`LR_SHARED` 句柄由系统管理，不调用 `DestroyIcon`。
+fn load_shared_icon(instance: windows::Win32::Foundation::HINSTANCE, size: i32) -> Option<HICON> {
+    let resource = PCWSTR(1usize as *const u16);
+    unsafe {
+        LoadImageW(instance, resource, IMAGE_ICON, size, size, LR_SHARED)
+            .ok()
+            .map(|handle| HICON(handle.0))
+    }
 }
 
 /// 初始化 Win32 控件并运行主窗口消息循环。
@@ -373,23 +405,29 @@ pub fn run() -> Result<()> {
 
         let module = GetModuleHandleW(None)?;
         let instance = module.into();
-        let window_class = WNDCLASSW {
+        let large_icon = load_shared_icon(instance, metrics.scale(32));
+        let small_icon = load_shared_icon(instance, metrics.scale(16));
+        let window_class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: large_icon.unwrap_or_default(),
+            hIconSm: small_icon.unwrap_or_default(),
             hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszClassName: WINDOW_CLASS,
             ..Default::default()
         };
-        if RegisterClassW(&window_class) == 0 {
+        if RegisterClassExW(&window_class) == 0 {
             return Err(Error::from_win32());
         }
 
+        let title = wide(&about::window_title());
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             WINDOW_CLASS,
-            w!("本机历史记录查看器"),
+            PCWSTR(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -577,7 +615,12 @@ unsafe fn draw_navigation_button(state: &WindowState, lparam: LPARAM) -> bool {
     if item.CtlType != ODT_BUTTON
         || !matches!(
             command_id,
-            ID_NAV_OVERVIEW | ID_NAV_USB | ID_NAV_NETWORK | ID_NAV_BROWSER | ID_NAV_SOURCES
+            ID_NAV_OVERVIEW
+                | ID_NAV_USB
+                | ID_NAV_NETWORK
+                | ID_NAV_BROWSER
+                | ID_NAV_SOURCES
+                | ID_NAV_ABOUT
         )
         || item.hDC.0.is_null()
     {
@@ -702,8 +745,10 @@ unsafe fn static_control_background(
     let dc = HDC(wparam.0 as *mut c_void);
     let control = HWND(lparam.0 as *mut c_void);
     let known_static = control == state.title
+        || control == state.header_icon
         || control == state.status
         || control == state.placeholder
+        || control == state.about_icon
         || state.filter_labels.contains(&control)
         || control == state.usb.action_label
         || control == state.usb.confidence_label;
@@ -736,7 +781,21 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         unsafe { create_nav_button(parent, ID_NAV_NETWORK, w!("网络记录"))? },
         unsafe { create_nav_button(parent, ID_NAV_BROWSER, w!("浏览器记录"))? },
         unsafe { create_nav_button(parent, ID_NAV_SOURCES, w!("数据源说明"))? },
+        unsafe { create_nav_button(parent, ID_NAV_ABOUT, w!("关于软件"))? },
     ];
+    let instance = unsafe { GetModuleHandleW(None)? }.into();
+    let header_image = load_shared_icon(instance, theme.metrics.scale(32));
+    let about_image = load_shared_icon(instance, theme.metrics.scale(96));
+    let header_icon = unsafe { create_icon_static(parent)? };
+    let about_icon = unsafe { create_icon_static(parent)? };
+    unsafe {
+        set_static_icon(header_icon, header_image);
+        set_static_icon(about_icon, about_image);
+    }
+    if header_image.is_none() {
+        let _ = unsafe { ShowWindow(header_icon, SW_HIDE) };
+    }
+    let _ = unsafe { ShowWindow(about_icon, SW_HIDE) };
     let title = unsafe { create_static(parent, w!("USB 设备历史"))? };
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
     let admin_rescan =
@@ -817,18 +876,39 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     };
     let placeholder = unsafe { create_static(parent, w!("正在准备页面……"))? };
     let _ = unsafe { ShowWindow(placeholder, SW_HIDE) };
+    let about_text = unsafe {
+        create_control(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            PCWSTR::null(),
+            WINDOW_STYLE(
+                WS_CHILD.0
+                    | WS_VSCROLL.0
+                    | ES_MULTILINE as u32
+                    | ES_READONLY as u32
+                    | ES_AUTOVSCROLL as u32,
+            ),
+            parent,
+            303,
+        )?
+    };
+    let _ = set_text(about_text, &about::about_text());
     let status = unsafe { create_static(parent, w!("准备扫描本机 USB 历史……"))? };
     let (sender, receiver) = mpsc::channel();
 
     let state = WindowState {
         theme,
         page: Page::Usb,
+        header_icon,
         title,
         list,
         browser_list,
         usb,
         details,
         placeholder,
+        about_icon,
+        about_text,
+        about_icon_loaded: about_image.is_some(),
         status,
         refresh,
         admin_rescan,
@@ -893,6 +973,7 @@ unsafe fn apply_fonts(state: &WindowState) {
         state.filter_labels[2],
         state.details,
         state.placeholder,
+        state.about_text,
     ] {
         unsafe { set_control_font(control, state.theme.body_font) };
     }
@@ -927,6 +1008,28 @@ unsafe fn create_nav_button(parent: HWND, id: i32, text: PCWSTR) -> Result<HWND>
             parent,
             id,
         )
+    }
+}
+
+/// 图标静态控件只引用共享资源；设置失败时调用方隐藏控件，主窗口仍可运行。
+unsafe fn create_icon_static(parent: HWND) -> Result<HWND> {
+    unsafe {
+        create_control(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_ICON.0),
+            parent,
+            0,
+        )
+    }
+}
+
+unsafe fn set_static_icon(control: HWND, icon: Option<HICON>) {
+    if let Some(icon) = icon {
+        unsafe {
+            SendMessageW(control, STM_SETICON, WPARAM(icon.0 as usize), LPARAM(0));
+        }
     }
 }
 
@@ -990,6 +1093,7 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32, notific
         ID_NAV_NETWORK => unsafe { show_page(window, state, Page::Network) },
         ID_NAV_BROWSER => unsafe { show_page(window, state, Page::Browser) },
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
+        ID_NAV_ABOUT => unsafe { show_page(window, state, Page::About) },
         ID_REFRESH => unsafe { start_scan(window, state) },
         ID_ADMIN_RESCAN => unsafe { launch_elevated_copy(window) },
         ID_APPLY_FILTER => unsafe { apply_filter(window, state, true) },
@@ -1091,9 +1195,10 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     }
     let show_standard_list = page == Page::Network;
     let show_browser_list = page == Page::Browser;
+    let show_about = page == Page::About;
     let show_details =
         page == Page::Usb || show_standard_list || show_browser_list || page == Page::Sources;
-    let show_placeholder = !show_details;
+    let show_placeholder = page == Page::Overview;
     let show_filters = matches!(page, Page::Usb | Page::Network | Page::Browser);
 
     let _ = unsafe {
@@ -1116,6 +1221,17 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
             if show_placeholder { SW_SHOW } else { SW_HIDE },
         )
     };
+    let _ = unsafe {
+        ShowWindow(
+            state.about_icon,
+            if show_about && state.about_icon_loaded {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        )
+    };
+    let _ = unsafe { ShowWindow(state.about_text, if show_about { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe { ShowWindow(state.refresh, SW_SHOW) };
     for control in [
         state.search,
@@ -1193,6 +1309,9 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                 unsafe { render_source_details(state, report) };
             }
         }
+        Page::About => {
+            let _ = set_text(state.title, "关于软件");
+        }
     }
     unsafe { layout_controls(window, state) };
 }
@@ -1214,6 +1333,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
         unsafe { move_control(*button, layout.nav_buttons[index]) };
     }
     unsafe {
+        move_control(state.header_icon, layout.header_icon);
         move_control(state.title, layout.title);
         move_control(state.refresh, layout.refresh);
         move_control(state.admin_rescan, layout.admin_rescan);
@@ -1242,6 +1362,11 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
         unsafe {
             move_control(active_list, layout.history_list);
             move_control(state.details, layout.history_details);
+        }
+    } else if state.page == Page::About {
+        unsafe {
+            move_control(state.about_icon, layout.about_icon);
+            move_control(state.about_text, layout.about_text);
         }
     } else {
         unsafe {

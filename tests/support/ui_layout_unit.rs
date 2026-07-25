@@ -97,6 +97,35 @@ fn minimum_navigation_reserves_six_non_overlapping_buttons() {
 }
 
 #[test]
+fn minimum_about_layout_keeps_the_scaled_icon_separate_from_text() {
+    let layout = calculate_layout(UiMetrics::new(96), 1024, 720);
+
+    assert_eq!(layout.about_icon.width(), 96);
+    assert_eq!(layout.about_icon.height(), 96);
+    assert!(layout.about_icon.right < layout.about_text.left);
+    assert!(layout.about_text.right <= 1024 - 16);
+    assert!(layout.about_text.bottom < layout.status.top);
+    assert!(layout.header_icon.right < layout.title.left);
+}
+
+#[test]
+fn about_layout_scales_with_the_rest_of_the_interface() {
+    let baseline = calculate_layout(UiMetrics::new(96), 1024, 720);
+
+    for dpi in [120, 144, 192] {
+        let metrics = UiMetrics::new(dpi);
+        let layout = calculate_layout(metrics, metrics.scale(1024), metrics.scale(720));
+
+        assert_rect_close(
+            layout.header_icon,
+            scale_rect(metrics, baseline.header_icon),
+        );
+        assert_rect_close(layout.about_icon, scale_rect(metrics, baseline.about_icon));
+        assert_rect_close(layout.about_text, scale_rect(metrics, baseline.about_text));
+    }
+}
+
+#[test]
 fn common_control_config_excludes_the_failing_standard_classes_flag() {
     let classes = common_control_classes();
 
@@ -113,9 +142,24 @@ fn scale_rect(metrics: UiMetrics, rect: UiRect) -> UiRect {
     }
 }
 
+fn assert_rect_close(actual: UiRect, expected: UiRect) {
+    for (actual, expected) in [
+        (actual.left, expected.left),
+        (actual.top, expected.top),
+        (actual.right, expected.right),
+        (actual.bottom, expected.bottom),
+    ] {
+        assert!(
+            (actual - expected).abs() <= 1,
+            "DPI 组合舍入偏差超过 1 像素：{actual} != {expected}"
+        );
+    }
+}
+
 fn layout_rects(layout: &UiLayout) -> Vec<UiRect> {
     let mut rects = layout.nav_buttons.to_vec();
     rects.extend([
+        layout.header_icon,
         layout.title,
         layout.admin_rescan,
         layout.refresh,
@@ -140,6 +184,8 @@ fn layout_rects(layout: &UiLayout) -> Vec<UiRect> {
         layout.history_details,
         layout.source_details,
         layout.placeholder,
+        layout.about_icon,
+        layout.about_text,
         layout.status,
     ]);
     rects
