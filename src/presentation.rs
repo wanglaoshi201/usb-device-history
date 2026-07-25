@@ -62,7 +62,7 @@ pub fn source_status_text(status: &SourceStatus) -> String {
 /// 生成 USB 页底部扫描摘要。
 pub fn usb_scan_summary(report: &UsbScanReport) -> String {
     let completeness = if report.is_partial() {
-        "部分数据源读取失败，无法确认完整总数"
+        "部分数据源读取失败或未完整读取，无法确认完整总数"
     } else {
         "数据源读取完成"
     };

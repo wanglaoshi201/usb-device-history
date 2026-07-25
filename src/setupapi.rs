@@ -19,6 +19,12 @@ pub struct SetupApiEvidenceReport {
     pub sources: Vec<SourceStatus>,
 }
 
+struct LimitedParseResult {
+    records: Vec<UsbEvidenceRecord>,
+    truncated: bool,
+    error: Option<io::Error>,
+}
+
 /// Parse setupapi.dev.log for USB device installation timestamps.
 pub fn parse_setupapi_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let log_path = r"C:\Windows\INF\setupapi.dev.log";
@@ -42,9 +48,9 @@ fn collect_setupapi_evidence_from_dir_with_limit(
     limit: usize,
 ) -> SetupApiEvidenceReport {
     let mut evidence = Vec::new();
-    let mut sources = Vec::new();
+    let (paths, mut sources) = discover_setupapi_paths(directory);
 
-    for path in discover_setupapi_paths(directory) {
+    for (index, path) in paths.iter().enumerate() {
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) => {
@@ -54,60 +60,99 @@ fn collect_setupapi_evidence_from_dir_with_limit(
         };
         let source_locator = path.to_string_lossy().into_owned();
         let remaining = limit.saturating_sub(evidence.len());
-        match parse_setupapi_evidence_reader_limited(
+        let parsed = parse_setupapi_evidence_reader_limited(
             BufReader::new(file),
             &source_locator,
             remaining,
-        ) {
-            Ok((mut records, truncated)) => {
-                let file_count = records.len();
-                evidence.append(&mut records);
-                if truncated {
-                    sources.push(SourceStatus {
-                        name: SOURCE_NAME,
-                        state: SourceState::Truncated,
-                        detail: Some(format!(
-                            "{}：本文件保留 {} 条，累计保留 {} 条，达到 {} 条读取上限",
-                            path.display(),
-                            file_count,
-                            evidence.len(),
-                            limit
-                        )),
-                    });
-                    // 达到全局上限后立即停止；不能再打开后续轮转文件，也不能多读一条再截断。
-                    break;
-                }
+        );
+        let file_count = parsed.records.len();
+        evidence.extend(parsed.records);
+
+        if parsed.truncated {
+            sources.push(SourceStatus {
+                name: SOURCE_NAME,
+                state: SourceState::Truncated,
+                detail: Some(format!(
+                    "{}：本文件保留 {} 条，累计保留 {} 条，达到 {} 条读取上限",
+                    path.display(),
+                    file_count,
+                    evidence.len(),
+                    limit
+                )),
+            });
+            // 文件清单已经确定；达到上限后不再打开剩余文件，但每个未读来源仍需明确状态。
+            for unread_path in &paths[index + 1..] {
                 sources.push(SourceStatus {
                     name: SOURCE_NAME,
-                    state: if file_count == 0 {
-                        SourceState::Empty
-                    } else {
-                        SourceState::Available
-                    },
-                    detail: Some(format!("{}：读取 {} 条", path.display(), file_count)),
+                    state: SourceState::Truncated,
+                    detail: Some(format!(
+                        "{}：因全局 {} 条上限未读取",
+                        unread_path.display(),
+                        limit
+                    )),
                 });
             }
-            Err(error) => sources.push(status_from_path_error(&path, &error)),
+            break;
         }
+
+        if let Some(error) = parsed.error {
+            let mut status = status_from_path_error(path, &error);
+            if file_count > 0 {
+                status.detail = Some(format!(
+                    "{}：{}；已保留 {} 条",
+                    path.display(),
+                    error,
+                    file_count
+                ));
+            }
+            sources.push(status);
+            continue;
+        }
+
+        sources.push(SourceStatus {
+            name: SOURCE_NAME,
+            state: if file_count == 0 {
+                SourceState::Empty
+            } else {
+                SourceState::Available
+            },
+            detail: Some(format!("{}：读取 {} 条", path.display(), file_count)),
+        });
     }
 
     SetupApiEvidenceReport { evidence, sources }
 }
 
 /// 返回主日志和普通轮转文件；缺少主日志仍保留其标准路径，以产生明确的 Unavailable 状态。
-fn discover_setupapi_paths(directory: &Path) -> Vec<PathBuf> {
+fn discover_setupapi_paths(directory: &Path) -> (Vec<PathBuf>, Vec<SourceStatus>) {
     let mut paths = Vec::new();
-    if let Ok(entries) = fs::read_dir(directory) {
-        for entry in entries.flatten() {
-            if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let normalized = name.to_ascii_lowercase();
-            if normalized == MAIN_LOG_NAME || normalized.starts_with("setupapi.dev.log.") {
-                paths.push(entry.path());
+    let mut statuses = Vec::new();
+    match fs::read_dir(directory) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        statuses.push(status_from_directory_error(directory, &error));
+                        continue;
+                    }
+                };
+                match entry.file_type() {
+                    Ok(file_type) if file_type.is_file() => {}
+                    Ok(_) => continue,
+                    Err(error) => {
+                        statuses.push(status_from_path_error(&entry.path(), &error));
+                        continue;
+                    }
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let normalized = name.to_ascii_lowercase();
+                if normalized == MAIN_LOG_NAME || normalized.starts_with("setupapi.dev.log.") {
+                    paths.push(entry.path());
+                }
             }
         }
+        Err(error) => statuses.push(status_from_directory_error(directory, &error)),
     }
 
     if !paths.iter().any(|path| {
@@ -124,12 +169,25 @@ fn discover_setupapi_paths(directory: &Path) -> Vec<PathBuf> {
             .cmp(&right.to_ascii_lowercase())
             .then_with(|| left.cmp(&right))
     });
-    paths
+    (paths, statuses)
 }
 
 fn status_from_path_error(path: &Path, error: &io::Error) -> SourceStatus {
-    let mut status = SourceStatus::from_io_error(SOURCE_NAME, error);
-    status.detail = Some(format!("{}：{}", path.display(), error));
+    SourceStatus {
+        name: SOURCE_NAME,
+        state: match error.kind() {
+            io::ErrorKind::NotFound => SourceState::Unavailable,
+            io::ErrorKind::PermissionDenied => SourceState::AccessDenied,
+            io::ErrorKind::InvalidData => SourceState::Corrupt,
+            _ => SourceState::Failed,
+        },
+        detail: Some(format!("{}：{}", path.display(), error)),
+    }
+}
+
+fn status_from_directory_error(directory: &Path, error: &io::Error) -> SourceStatus {
+    let mut status = status_from_path_error(directory, error);
+    status.detail = Some(format!("枚举目录 {}：{}", directory.display(), error));
     status
 }
 
@@ -138,28 +196,47 @@ pub fn parse_setupapi_evidence_reader(
     reader: impl BufRead,
     source_path: &str,
 ) -> io::Result<Vec<UsbEvidenceRecord>> {
-    parse_setupapi_evidence_reader_limited(reader, source_path, usize::MAX)
-        .map(|(evidence, _)| evidence)
+    let parsed = parse_setupapi_evidence_reader_limited(reader, source_path, usize::MAX);
+    match parsed.error {
+        Some(error) => Err(error),
+        None => Ok(parsed.records),
+    }
 }
 
 fn parse_setupapi_evidence_reader_limited(
     mut reader: impl BufRead,
     source_path: &str,
     limit: usize,
-) -> io::Result<(Vec<UsbEvidenceRecord>, bool)> {
+) -> LimitedParseResult {
     let mut evidence = Vec::new();
     let mut current_device = None;
-    let mut line = String::new();
+    let mut line_bytes = Vec::new();
 
     loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            return Ok((evidence, false));
+        line_bytes.clear();
+        match reader.read_until(b'\n', &mut line_bytes) {
+            Ok(0) => {
+                return LimitedParseResult {
+                    records: evidence,
+                    truncated: false,
+                    error: None,
+                };
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return LimitedParseResult {
+                    records: evidence,
+                    truncated: false,
+                    error: Some(error),
+                };
+            }
         }
+        // SetupAPI 是本地 ANSI 文本；仅匹配 ASCII 标记，非 UTF-8 字节以替换字符保留边界。
+        let line = String::from_utf8_lossy(&line_bytes);
         let line = line.trim();
         let normalized = line.to_ascii_uppercase();
 
-        if normalized.starts_with(">>>") && line.contains('[') && line.contains(']') {
+        if normalized.starts_with(">>>") && line.contains('[') {
             // 任意新的方括号 section 都先终止旧设备上下文，防止后续普通段的时间串到前一个 USB。
             current_device = None;
             if normalized.contains("DEVICE INSTALL") {
@@ -198,7 +275,11 @@ fn parse_setupapi_evidence_reader_limited(
         }
         // 只多识别第 limit+1 条有效记录作为 lookahead；发现后立即停止且不保留该条。
         if evidence.len() == limit {
-            return Ok((evidence, true));
+            return LimitedParseResult {
+                records: evidence,
+                truncated: true,
+                error: None,
+            };
         }
         evidence.push(record);
     }
@@ -268,6 +349,7 @@ fn split_instance_identity(instance: &str) -> Option<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     struct TestDirectory(std::path::PathBuf);
 
@@ -289,34 +371,108 @@ mod tests {
         }
     }
 
+    struct ReadThenError {
+        data: Cursor<Vec<u8>>,
+        kind: io::ErrorKind,
+        failed: bool,
+    }
+
+    impl std::io::Read for ReadThenError {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let read = std::io::Read::read(&mut self.data, buffer)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            if self.failed {
+                return Ok(0);
+            }
+            self.failed = true;
+            Err(io::Error::new(self.kind, "injected read error"))
+        }
+    }
+
     #[test]
     fn limited_parser_distinguishes_exact_limit_from_over_limit() {
         let exact = include_str!("../tests/fixtures/setupapi-usbstor.log");
         let over = include_str!("../tests/fixtures/setupapi-multiple.log");
 
-        let (exact_evidence, exact_truncated) =
-            parse_setupapi_evidence_reader_limited(exact.as_bytes(), "exact.log", 1).unwrap();
-        let (over_evidence, over_truncated) =
-            parse_setupapi_evidence_reader_limited(over.as_bytes(), "over.log", 1).unwrap();
+        let exact_result = parse_setupapi_evidence_reader_limited(exact.as_bytes(), "exact.log", 1);
+        let over_result = parse_setupapi_evidence_reader_limited(over.as_bytes(), "over.log", 1);
 
-        assert_eq!(exact_evidence.len(), 1);
-        assert!(!exact_truncated);
-        assert_eq!(over_evidence.len(), 1);
-        assert!(over_truncated);
+        assert_eq!(exact_result.records.len(), 1);
+        assert!(!exact_result.truncated);
+        assert!(exact_result.error.is_none());
+        assert_eq!(over_result.records.len(), 1);
+        assert!(over_result.truncated);
+        assert!(over_result.error.is_none());
+    }
+
+    #[test]
+    fn limited_parser_preserves_records_before_an_io_error() {
+        let reader = ReadThenError {
+            data: Cursor::new(include_bytes!("../tests/fixtures/setupapi-usbstor.log").to_vec()),
+            kind: io::ErrorKind::PermissionDenied,
+            failed: false,
+        };
+
+        let result =
+            parse_setupapi_evidence_reader_limited(BufReader::new(reader), "partial.log", 10);
+
+        assert_eq!(result.records.len(), 1);
+        assert!(!result.truncated);
+        assert_eq!(
+            result.error.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::PermissionDenied)
+        );
     }
 
     #[test]
     fn collector_detects_an_extra_record_in_a_later_file() {
         let directory = TestDirectory::new();
-        let input = include_str!("../tests/fixtures/setupapi-usbstor.log");
-        std::fs::write(directory.0.join("setupapi.dev.log"), input).unwrap();
-        std::fs::write(directory.0.join("setupapi.dev.log.1"), input).unwrap();
+        let one = include_str!("../tests/fixtures/setupapi-usbstor.log");
+        let two = include_str!("../tests/fixtures/setupapi-multiple.log");
+        std::fs::write(directory.0.join("setupapi.dev.log"), two).unwrap();
+        std::fs::write(directory.0.join("setupapi.dev.log.1"), one).unwrap();
+        std::fs::write(directory.0.join("setupapi.dev.log.2"), one).unwrap();
 
         let report = collect_setupapi_evidence_from_dir_with_limit(&directory.0, 1);
 
         assert_eq!(report.evidence.len(), 1);
-        assert_eq!(report.sources.len(), 2);
-        assert_eq!(report.sources[0].state, crate::app::SourceState::Available);
-        assert_eq!(report.sources[1].state, crate::app::SourceState::Truncated);
+        assert_eq!(report.sources.len(), 3);
+        assert!(
+            report
+                .sources
+                .iter()
+                .all(|status| status.state == crate::app::SourceState::Truncated)
+        );
+        assert!(report.sources[1..].iter().all(|status| {
+            status
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("因全局 1 条上限未读取"))
+        }));
+    }
+
+    #[test]
+    fn setupapi_error_mapping_treats_invalid_data_as_corrupt() {
+        let path = Path::new("setupapi.dev.log");
+
+        assert_eq!(
+            status_from_path_error(path, &io::Error::new(io::ErrorKind::InvalidData, "invalid"))
+                .state,
+            SourceState::Corrupt
+        );
+        assert_eq!(
+            status_from_path_error(path, &io::Error::from(io::ErrorKind::PermissionDenied)).state,
+            SourceState::AccessDenied
+        );
+        assert_eq!(
+            status_from_path_error(path, &io::Error::from(io::ErrorKind::NotFound)).state,
+            SourceState::Unavailable
+        );
+        assert_eq!(
+            status_from_path_error(path, &io::Error::other("other")).state,
+            SourceState::Failed
+        );
     }
 }

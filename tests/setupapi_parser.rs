@@ -128,6 +128,18 @@ fn preserves_complete_usbstor_identity() {
 }
 
 #[test]
+fn parses_usb_section_after_non_utf8_ansi_bytes() {
+    let mut input = b"local device name: ".to_vec();
+    input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    input.extend_from_slice(include_bytes!("fixtures/setupapi-usbstor.log"));
+
+    let evidence = parse_setupapi_evidence_reader(Cursor::new(input), "ansi.log").unwrap();
+
+    assert_eq!(evidence.len(), 1);
+    assert_eq!(evidence[0].serial.as_deref(), Some("SERIAL-A&0"));
+}
+
+#[test]
 fn ignores_non_usb_and_invalid_install_sections() {
     let input = "\
 >>>  [Device Install (Hardware initiated) - PCI\\VEN_1234\\INSTANCE]\n\
@@ -144,7 +156,7 @@ fn ignores_non_usb_and_invalid_install_sections() {
 fn does_not_carry_a_usb_instance_across_another_section_header() {
     let input = "\
 >>>  [Device Install (Hardware initiated) - USB\\VID_0781&PID_5591\\SERIAL-A]\n\
->>>  [Driver Install (Add Service) - disk.inf]\n\
+>>>  [Driver Install (Add Service) - disk.inf\n\
 >>>  Section start 2026/03/03 11:22:33.000\n";
 
     let evidence = parse_setupapi_evidence_reader(Cursor::new(input), "fixture.log").unwrap();
@@ -180,33 +192,43 @@ fn missing_main_log_does_not_discard_rotated_log_evidence() {
 }
 
 #[test]
-fn invalid_utf8_in_one_log_does_not_discard_another_logs_evidence() {
-    let directory = TempDirectory::new("invalid-utf8");
-    std::fs::write(directory.0.join("setupapi.dev.log"), [0xff, 0xfe, 0xfd]).unwrap();
-    std::fs::write(
-        directory.0.join("setupapi.dev.log.1"),
-        include_str!("fixtures/setupapi-usbstor.log"),
-    )
-    .unwrap();
+fn ansi_bytes_do_not_mark_a_setupapi_log_corrupt() {
+    let directory = TempDirectory::new("ansi");
+    let mut input = vec![0xff, 0xfe, b'\n'];
+    input.extend_from_slice(include_bytes!("fixtures/setupapi-usbstor.log"));
+    std::fs::write(directory.0.join("setupapi.dev.log"), input).unwrap();
 
     let report = collect_setupapi_evidence_from_dir(&directory.0);
 
     assert_eq!(report.evidence.len(), 1);
-    assert_eq!(report.sources.len(), 2);
+    assert_eq!(report.sources.len(), 1);
     assert_eq!(
         report.sources[0].state,
-        usb_device_history::app::SourceState::Failed
-    );
-    assert!(
-        report.sources[0]
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.contains("setupapi.dev.log"))
-    );
-    assert_eq!(
-        report.sources[1].state,
         usb_device_history::app::SourceState::Available
     );
+}
+
+#[test]
+fn reports_directory_enumeration_and_main_file_errors() {
+    let directory = TempDirectory::new("missing-directory");
+    std::fs::remove_dir_all(&directory.0).unwrap();
+
+    let report = collect_setupapi_evidence_from_dir(&directory.0);
+
+    assert!(report.evidence.is_empty());
+    assert_eq!(report.sources.len(), 2);
+    assert!(
+        report
+            .sources
+            .iter()
+            .all(|status| status.state == usb_device_history::app::SourceState::Unavailable)
+    );
+    assert!(report.sources.iter().all(|status| {
+        status
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains(directory.0.to_string_lossy().as_ref()))
+    }));
 }
 
 #[test]

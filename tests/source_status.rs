@@ -2,7 +2,7 @@ use std::io;
 
 use chrono::Local;
 use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
-use usb_device_history::presentation::source_status_text;
+use usb_device_history::presentation::{source_status_text, usb_scan_summary};
 
 /// 缺少数据源不等于扫描失败；只有实际读取异常才标记为“部分数据”。
 #[test]
@@ -51,4 +51,5 @@ fn report_is_partial_when_any_source_failed() {
     };
 
     assert!(report.is_partial());
+    assert!(usb_scan_summary(&report).contains("读取失败或未完整读取"));
 }
