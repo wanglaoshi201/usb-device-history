@@ -13,6 +13,7 @@ pub mod presentation;
 pub mod registry;
 pub mod setupapi;
 pub mod ui;
+pub mod usb;
 pub mod vendors;
 pub mod wmi_query;
 
