@@ -156,6 +156,103 @@ fn direct_usbstor_inventory_anchors_matching_wpd_evidence() {
 }
 
 #[test]
+fn canonical_wpd_storage_with_an_unowned_drive_stays_with_its_anchor() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
+    wpd.source_name = "WPD".to_string();
+    wpd.storage_id =
+        Some(r"SWD\WPDBUSENUM\_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+    wpd.drive_letter = Some("E:".to_string());
+
+    let report = correlate_evidence(vec![wpd, anchor]);
+    let wpd = timeline_event(&report, "wpd");
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert_eq!(wpd.profile_id, Some(0));
+    assert_eq!(wpd.confidence, Some(AssociationConfidence::Indirect));
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn storage_match_does_not_promote_an_unmatched_instance_or_pair_a_session() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut connected = evidence(EvidenceAction::Connected, Some(1), "connected");
+    connected.storage_id =
+        Some(r"SWD\WPDBUSENUM\_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+    connected.device_instance = Some(r"ROOT\UNVERIFIED\INSTANCE-A".to_string());
+    let mut disconnected = evidence(EvidenceAction::Disconnected, Some(2), "disconnected");
+    disconnected.storage_id = connected.storage_id.clone();
+    disconnected.device_instance = connected.device_instance.clone();
+
+    let report = correlate_evidence(vec![disconnected, connected, anchor]);
+    let connected = timeline_event(&report, "connected");
+    let disconnected = timeline_event(&report, "disconnected");
+
+    assert_eq!(connected.profile_id, Some(0));
+    assert_eq!(connected.confidence, Some(AssociationConfidence::Indirect));
+    assert_eq!(
+        disconnected.confidence,
+        Some(AssociationConfidence::Indirect)
+    );
+    assert_eq!(disconnected.paired_evidence_id, None);
+    assert_eq!(disconnected.duration_seconds, None);
+}
+
+#[test]
+fn shared_storage_support_is_ambiguous_regardless_of_anchor_sort_order() {
+    for support_locator in ["A-support-before-anchors", "Z-support-after-anchors"] {
+        for reverse_input in [false, true] {
+            let mut first = inventory_storage(
+                "anchor-a",
+                r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SHARED",
+                "测试 U 盘 A",
+            );
+            first.vid = Some("1111".to_string());
+            first.pid = Some("2222".to_string());
+            first.serial = Some("SERIAL-A".to_string());
+            let mut second = inventory_storage(
+                "anchor-b",
+                r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SHARED",
+                "测试 U 盘 B",
+            );
+            second.vid = Some("3333".to_string());
+            second.pid = Some("4444".to_string());
+            second.serial = Some("SERIAL-B".to_string());
+            let mut support = evidence(EvidenceAction::Seen, None, "support");
+            support.source_name = "WPD".to_string();
+            support.source_locator = support_locator.to_string();
+            support.storage_id =
+                Some(r"SWD\WPDBUSENUM\_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SHARED".to_string());
+
+            let mut records = vec![support, first, second];
+            if reverse_input {
+                records.reverse();
+            }
+            let report = correlate_evidence(records);
+            let support = timeline_event(&report, "support");
+
+            assert_eq!(report.profiles.len(), 2);
+            assert_eq!(support.profile_id, None);
+            assert!(support.association_reason.contains("歧义"));
+            assert!(
+                report
+                    .unmatched_evidence_ids
+                    .contains(&evidence_id(&report, "support"))
+            );
+        }
+    }
+}
+
+#[test]
 fn indirect_wpd_storage_identity_does_not_anchor_by_itself() {
     let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
     wpd.source_name = "WPD".to_string();
@@ -190,6 +287,36 @@ fn canonicalization_keeps_different_interface_segments_separate() {
         report.unmatched_evidence_ids,
         vec![evidence_id(&report, "interface")]
     );
+}
+
+#[test]
+fn ordinary_instance_keeps_usb_segment_inside_its_original_path() {
+    let anchor = inventory_instance("inventory", r"USB\SERIAL-A", "测试 USB 设备");
+    let mut support = evidence(EvidenceAction::Seen, None, "support");
+    support.device_instance = Some(r"ROOT\OTHER\USB\SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![support, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 1);
+    assert_eq!(timeline_event(&report, "support").profile_id, None);
+}
+
+#[test]
+fn ordinary_instance_keeps_a_guid_shaped_real_serial_segment() {
+    let anchor = inventory_instance(
+        "inventory",
+        r"USB\VID_1234&PID_5678\{A5DCBF10-6530-11D2-901F-00C04FB951ED}",
+        "测试 USB 设备",
+    );
+    let mut support = evidence(EvidenceAction::Seen, None, "support");
+    support.device_instance = Some(r"USB\VID_1234&PID_5678".to_string());
+
+    let report = correlate_evidence(vec![support, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 1);
+    assert_eq!(timeline_event(&report, "support").profile_id, None);
 }
 
 #[test]
@@ -540,7 +667,7 @@ fn leaves_drive_only_evidence_unmatched_when_drive_is_ambiguous() {
 }
 
 #[test]
-fn keeps_cross_profile_strong_alias_conflict_unmatched() {
+fn support_instance_does_not_create_a_false_cross_profile_conflict() {
     let first = exact(
         EvidenceAction::Seen,
         Some(1),
@@ -562,25 +689,15 @@ fn keeps_cross_profile_strong_alias_conflict_unmatched() {
     conflict.device_instance = Some("INSTANCE-B".to_string());
 
     let report = correlate_evidence(vec![conflict, second, first]);
-    let conflict = report
-        .timeline
-        .iter()
-        .find(|event| event.evidence_id == 3)
-        .unwrap();
+    let second = timeline_event(&report, "second");
+    let conflict = timeline_event(&report, "conflict");
 
-    assert_eq!(conflict.profile_id, None);
-    assert!(
-        conflict
-            .association_reason
-            .contains("强标识分别指向多个设备档案")
-    );
-    assert!(conflict.conflict.is_some());
-    assert!(
-        report
-            .profiles
-            .iter()
-            .all(|profile| profile.conflict.is_some())
-    );
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(second.profile_id, Some(0));
+    assert_eq!(conflict.profile_id, Some(0));
+    assert!(second.conflict.is_none());
+    assert!(conflict.conflict.is_none());
+    assert!(report.profiles[0].conflict.is_none());
 }
 
 #[test]

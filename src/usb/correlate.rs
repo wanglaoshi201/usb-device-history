@@ -55,18 +55,15 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         record.id = index as u64 + 1;
     }
 
-    // 先从整批证据收集物理锚点，确保先出现的接口证据也能关联到后出现的库存记录。
-    let anchor_keys: BTreeSet<_> = evidence
-        .iter()
-        .filter(|record| is_profile_anchor(record))
-        .flat_map(|record| device_aliases(record).into_iter().map(|(key, _, _)| key))
-        .collect();
     let mut owners = BTreeMap::<DeviceKey, AliasOwner>::new();
     let mut groups = Vec::<Group>::new();
-    let mut timeline = Vec::with_capacity(evidence.len());
+    let mut timeline: Vec<Option<UsbTimelineEvent>> = (0..evidence.len()).map(|_| None).collect();
 
-    // 第一遍只使用强标识；一个证据跨越多个既有档案时宁可保留冲突，也不合并档案。
+    // 第一遍只让物理锚点建立档案并完成别名唯一性判定，杜绝支持证据先占档案。
     for (index, record) in evidence.iter().enumerate() {
+        if !is_profile_anchor(record) {
+            continue;
+        }
         let aliases = device_aliases(record);
         let matched_profiles: BTreeSet<_> = aliases
             .iter()
@@ -87,49 +84,38 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                 None,
             ),
             0 => {
-                if !is_profile_anchor(record)
-                    && !aliases.iter().any(|(key, _, _)| anchor_keys.contains(key))
-                {
+                let safe_aliases: Vec<_> = aliases
+                    .iter()
+                    .filter(|(key, _, _)| !owners.contains_key(key))
+                    .cloned()
+                    .collect();
+                if has_ambiguous_alias && exact_alias(&safe_aliases).is_none() {
+                    let message = "强标识在本次扫描中已指向多个设备档案".to_string();
                     (
                         None,
                         AssociationConfidence::Indirect,
-                        UNANCHORED_REASON.to_string(),
-                        None,
+                        message.clone(),
+                        Some(message),
                     )
                 } else {
-                    let safe_aliases: Vec<_> = aliases
-                        .iter()
-                        .filter(|(key, _, _)| !owners.contains_key(key))
-                        .cloned()
-                        .collect();
-                    if has_ambiguous_alias && exact_alias(&safe_aliases).is_none() {
-                        let message = "强标识在本次扫描中已指向多个设备档案".to_string();
-                        (
-                            None,
-                            AssociationConfidence::Indirect,
-                            message.clone(),
-                            Some(message),
-                        )
-                    } else {
-                        let profile_id = groups.len();
-                        let conflict =
-                            has_ambiguous_alias.then(|| "证据包含已歧义的共享强标识".to_string());
-                        groups.push(Group {
-                            evidence_indices: vec![index],
-                            exact_key: exact_alias(&safe_aliases),
-                            conflict: conflict.clone(),
-                        });
-                        for (key, _, _) in &safe_aliases {
-                            owners.insert(key.clone(), AliasOwner::Unique(profile_id));
-                        }
-                        let (confidence, reason) = strongest_alias(&safe_aliases);
-                        let reason = if has_ambiguous_alias {
-                            format!("{reason}；共享强标识已标记为歧义")
-                        } else {
-                            reason.to_string()
-                        };
-                        (Some(profile_id), confidence, reason, conflict)
+                    let profile_id = groups.len();
+                    let conflict =
+                        has_ambiguous_alias.then(|| "证据包含已歧义的共享强标识".to_string());
+                    groups.push(Group {
+                        evidence_indices: vec![index],
+                        exact_key: exact_alias(&safe_aliases),
+                        conflict: conflict.clone(),
+                    });
+                    for (key, _, _) in &safe_aliases {
+                        owners.insert(key.clone(), AliasOwner::Unique(profile_id));
                     }
+                    let (confidence, reason) = strongest_alias(&safe_aliases);
+                    let reason = if has_ambiguous_alias {
+                        format!("{reason}；共享强标识已标记为歧义")
+                    } else {
+                        reason.to_string()
+                    };
+                    (Some(profile_id), confidence, reason, conflict)
                 }
             }
             1 => {
@@ -169,6 +155,14 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                         Some(message),
                     )
                 } else {
+                    // 当前证据的可信度只取处理前已实际命中的别名，不能被本条新别名抬升。
+                    let matched_aliases: Vec<_> = aliases
+                        .iter()
+                        .filter(|(key, _, _)| {
+                            owners.get(key) == Some(&AliasOwner::Unique(profile_id))
+                        })
+                        .cloned()
+                        .collect();
                     groups[profile_id].evidence_indices.push(index);
                     if groups[profile_id].exact_key.is_none() {
                         groups[profile_id].exact_key = current_exact;
@@ -178,13 +172,6 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                             owners.insert(key.clone(), AliasOwner::Unique(profile_id));
                         }
                     }
-                    let matched_aliases: Vec<_> = aliases
-                        .iter()
-                        .filter(|(key, _, _)| {
-                            owners.get(key) == Some(&AliasOwner::Unique(profile_id))
-                        })
-                        .cloned()
-                        .collect();
                     let (confidence, reason) = strongest_alias(&matched_aliases);
                     let conflict =
                         has_ambiguous_alias.then(|| "证据包含已歧义的共享强标识".to_string());
@@ -215,7 +202,7 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
             }
         };
 
-        timeline.push(UsbTimelineEvent {
+        timeline[index] = Some(UsbTimelineEvent {
             evidence_id: record.id,
             profile_id,
             confidence: Some(confidence),
@@ -226,64 +213,195 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         });
     }
 
-    // 间接标识只有在本次扫描中唯一属于一个强关联档案时才可使用。
+    let anchor_owners = owners.clone();
+
+    // 支持证据归档前，先用锚点建立盘符、卷和规范化存储身份的唯一所有者。
     let mut storage_owners = BTreeMap::new();
     let mut volume_owners = BTreeMap::new();
     let mut drive_owners = BTreeMap::new();
     for (index, event) in timeline.iter().enumerate() {
-        // 间接存储证据不能反过来声明盘符或卷的所有权，否则会掩盖跨档案冲突。
+        let Some(event) = event else {
+            continue;
+        };
         if event.confidence == Some(AssociationConfidence::Indirect) {
             continue;
         }
         if let Some(profile_id) = event.profile_id {
             add_unique_owner(
                 &mut storage_owners,
-                evidence[index].storage_id.as_deref(),
+                evidence[index]
+                    .storage_id
+                    .as_deref()
+                    .and_then(canonical_identity),
                 profile_id,
             );
             add_unique_owner(
                 &mut volume_owners,
-                evidence[index].volume_guid.as_deref(),
+                evidence[index].volume_guid.as_deref().and_then(normalized),
                 profile_id,
             );
             add_unique_owner(
                 &mut drive_owners,
-                evidence[index].drive_letter.as_deref(),
+                evidence[index].drive_letter.as_deref().and_then(normalized),
+                profile_id,
+            );
+        }
+    }
+
+    // 第二遍仅将支持证据关联到已经完成唯一性判定的锚点，绝不新建设备档案。
+    for (index, record) in evidence.iter().enumerate() {
+        if is_profile_anchor(record) {
+            continue;
+        }
+        let aliases = device_aliases(record);
+        let anchor_profiles: BTreeSet<_> = aliases
+            .iter()
+            .filter_map(|(key, _, _)| match anchor_owners.get(key) {
+                Some(AliasOwner::Unique(profile_id)) => Some(*profile_id),
+                _ => None,
+            })
+            .collect();
+        let known_profiles: BTreeSet<_> = aliases
+            .iter()
+            .filter_map(|(key, _, _)| match owners.get(key) {
+                Some(AliasOwner::Unique(profile_id)) => Some(*profile_id),
+                _ => None,
+            })
+            .collect();
+        let has_ambiguous_alias = aliases
+            .iter()
+            .any(|(key, _, _)| owners.get(key) == Some(&AliasOwner::Ambiguous));
+
+        let (profile_id, confidence, reason, conflict) = if aliases.is_empty() {
+            (
+                None,
+                AssociationConfidence::Indirect,
+                "没有可用于设备归并的强标识".to_string(),
+                None,
+            )
+        } else if anchor_profiles.len() > 1 || known_profiles.len() > 1 {
+            let message = "强标识分别指向多个设备档案".to_string();
+            for profile_id in &known_profiles {
+                groups[*profile_id].conflict = Some(message.clone());
+            }
+            (
+                None,
+                AssociationConfidence::Indirect,
+                message.clone(),
+                Some(message),
+            )
+        } else if let Some(profile_id) = anchor_profiles.iter().next().copied() {
+            // 只用锚点 owners 中实际命中的别名计算当前事件可信度；本条新别名只登记到已知 owners。
+            let matched_aliases: Vec<_> = aliases
+                .iter()
+                .filter(|(key, _, _)| {
+                    anchor_owners.get(key) == Some(&AliasOwner::Unique(profile_id))
+                })
+                .cloned()
+                .collect();
+            let (confidence, reason) = strongest_alias(&matched_aliases);
+            let indirect_conflict = if confidence == AssociationConfidence::Indirect
+                && (record.volume_guid.is_some() || record.drive_letter.is_some())
+            {
+                match indirect_owner(record, &storage_owners, &volume_owners, &drive_owners) {
+                    IndirectAssociation::Matched(owner, _) if owner == profile_id => None,
+                    IndirectAssociation::Matched(_, reason)
+                    | IndirectAssociation::Unmatched(reason) => Some(reason),
+                }
+            } else {
+                None
+            };
+
+            if let Some(reason) = indirect_conflict {
+                (None, AssociationConfidence::Indirect, reason, None)
+            } else {
+                groups[profile_id].evidence_indices.push(index);
+                for (key, _, _) in &aliases {
+                    if !owners.contains_key(key) {
+                        owners.insert(key.clone(), AliasOwner::Unique(profile_id));
+                    }
+                }
+                let conflict =
+                    has_ambiguous_alias.then(|| "证据包含已歧义的共享强标识".to_string());
+                if let Some(message) = &conflict
+                    && groups[profile_id].conflict.is_none()
+                {
+                    groups[profile_id].conflict = Some(message.clone());
+                }
+                let reason = if has_ambiguous_alias {
+                    format!("{reason}；共享强标识已标记为歧义")
+                } else {
+                    reason.to_string()
+                };
+                (Some(profile_id), confidence, reason, conflict)
+            }
+        } else if has_ambiguous_alias {
+            let message = "强标识在本次扫描中存在歧义，已指向多个设备档案".to_string();
+            (
+                None,
+                AssociationConfidence::Indirect,
+                message.clone(),
+                Some(message),
+            )
+        } else {
+            (
+                None,
+                AssociationConfidence::Indirect,
+                UNANCHORED_REASON.to_string(),
+                None,
+            )
+        };
+
+        timeline[index] = Some(UsbTimelineEvent {
+            evidence_id: record.id,
+            profile_id,
+            confidence: Some(confidence),
+            association_reason: reason,
+            conflict,
+            paired_evidence_id: None,
+            duration_seconds: None,
+        });
+    }
+
+    // 重新收集所有已确认直接证据的间接标识，再处理只含盘符或卷的弱证据。
+    storage_owners.clear();
+    volume_owners.clear();
+    drive_owners.clear();
+    for (index, event) in timeline.iter().enumerate() {
+        let Some(event) = event else {
+            continue;
+        };
+        if event.confidence == Some(AssociationConfidence::Indirect) {
+            continue;
+        }
+        if let Some(profile_id) = event.profile_id {
+            add_unique_owner(
+                &mut storage_owners,
+                evidence[index]
+                    .storage_id
+                    .as_deref()
+                    .and_then(canonical_identity),
+                profile_id,
+            );
+            add_unique_owner(
+                &mut volume_owners,
+                evidence[index].volume_guid.as_deref().and_then(normalized),
+                profile_id,
+            );
+            add_unique_owner(
+                &mut drive_owners,
+                evidence[index].drive_letter.as_deref().and_then(normalized),
                 profile_id,
             );
         }
     }
 
     for (index, event) in timeline.iter_mut().enumerate() {
-        if let Some(profile_id) = event.profile_id {
-            // 存储身份已命中锚点时，仍须保留原有的盘符/卷交叉校验语义。
-            if event.confidence == Some(AssociationConfidence::Indirect)
-                && (evidence[index].volume_guid.is_some() || evidence[index].drive_letter.is_some())
-            {
-                match indirect_owner(
-                    &evidence[index],
-                    &storage_owners,
-                    &volume_owners,
-                    &drive_owners,
-                ) {
-                    IndirectAssociation::Matched(owner, _) if owner == profile_id => {}
-                    IndirectAssociation::Matched(_, reason)
-                    | IndirectAssociation::Unmatched(reason) => {
-                        event.profile_id = None;
-                        event.association_reason = reason;
-                        groups[profile_id]
-                            .evidence_indices
-                            .retain(|evidence_index| *evidence_index != index);
-                    }
-                }
-            }
-            continue;
-        }
-        if event.conflict.is_some() {
-            continue;
-        }
-        // 带接口或存储身份的记录必须精确命中锚点，不能再被盘符等弱线索覆盖未锚定原因。
-        if !device_aliases(&evidence[index]).is_empty() {
+        let event = event.as_mut().expect("每条证据都应生成时间线事件");
+        if event.profile_id.is_some()
+            || event.conflict.is_some()
+            || !device_aliases(&evidence[index]).is_empty()
+        {
             continue;
         }
         match indirect_owner(
@@ -304,6 +422,10 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         }
     }
 
+    let mut timeline: Vec<_> = timeline
+        .into_iter()
+        .map(|event| event.expect("每条证据都应生成时间线事件"))
+        .collect();
     let profiles: Vec<_> = groups
         .iter()
         .enumerate()
@@ -384,36 +506,41 @@ fn normalized(value: &str) -> Option<String> {
 
 /// 仅为关联键规范化 Windows 设备路径；原始证据字段保持不变。
 fn canonical_identity(value: &str) -> Option<String> {
-    let value = value.trim().to_ascii_uppercase().replace('#', "\\");
-    let value = value
+    let value = normalized(value)?;
+
+    // 只有明确的设备接口路径才把井号视作分隔符并移除末尾接口类 GUID。
+    if let Some(interface) = value
         .strip_prefix(r"\\?\")
         .or_else(|| value.strip_prefix(r"\??\"))
-        .unwrap_or(&value);
-    let mut segments: Vec<_> = value
-        .split('\\')
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments
-        .last()
-        .is_some_and(|segment| is_braced_guid(segment))
     {
-        segments.pop();
-    }
-
-    // WPD 等来源会在真实 USB/USBSTOR 身份前增加包装段，只丢弃这些明确包装前缀。
-    if let Some(structure_index) = segments.iter().position(|segment| {
-        *segment == "USB" || *segment == "USBSTOR" || segment.ends_with("_USBSTOR")
-    }) {
-        segments.drain(..structure_index);
+        let interface = interface.replace('#', "\\");
+        let mut segments: Vec<_> = interface
+            .split('\\')
+            .filter(|segment| !segment.is_empty())
+            .collect();
         if segments
-            .first()
-            .is_some_and(|segment| segment.ends_with("_USBSTOR"))
+            .last()
+            .is_some_and(|segment| is_braced_guid(segment))
         {
-            segments[0] = "USBSTOR";
+            segments.pop();
         }
+        return (!segments.is_empty()).then(|| segments.join("\\"));
     }
 
-    (!segments.is_empty()).then(|| segments.join("\\"))
+    // 只识别完整 WPD 包装，普通实例路径中的中间 USB 段必须原样保留。
+    if let Some(storage) = value.strip_prefix(r"SWD\WPDBUSENUM\_??_USBSTOR")
+        && (storage.is_empty() || storage.starts_with('\\') || storage.starts_with('#'))
+    {
+        let storage = storage.replace('#', "\\");
+        let mut identity = "USBSTOR".to_string();
+        for segment in storage.split('\\').filter(|segment| !segment.is_empty()) {
+            identity.push('\\');
+            identity.push_str(segment);
+        }
+        return Some(identity);
+    }
+
+    Some(value)
 }
 
 /// 只接受带花括号、分组和十六进制位均合法的标准 GUID 段。
@@ -534,10 +661,10 @@ fn exact_alias(aliases: &[(DeviceKey, AssociationConfidence, &'static str)]) -> 
 
 fn add_unique_owner(
     owners: &mut BTreeMap<String, Option<usize>>,
-    value: Option<&str>,
+    value: Option<String>,
     profile_id: usize,
 ) {
-    let Some(value) = value.and_then(normalized) else {
+    let Some(value) = value else {
         return;
     };
     match owners.entry(value) {
@@ -564,11 +691,23 @@ fn indirect_owner(
 
     // 所有已提供的间接标识必须共同支持同一档案；任一歧义值都会阻止关联。
     for (value, owners, label) in [
-        (record.storage_id.as_deref(), storage_owners, "存储标识"),
-        (record.volume_guid.as_deref(), volume_owners, "卷标识"),
-        (record.drive_letter.as_deref(), drive_owners, "盘符"),
+        (
+            record.storage_id.as_deref().and_then(canonical_identity),
+            storage_owners,
+            "存储标识",
+        ),
+        (
+            record.volume_guid.as_deref().and_then(normalized),
+            volume_owners,
+            "卷标识",
+        ),
+        (
+            record.drive_letter.as_deref().and_then(normalized),
+            drive_owners,
+            "盘符",
+        ),
     ] {
-        let Some(value) = value.and_then(normalized) else {
+        let Some(value) = value else {
             continue;
         };
         has_value = true;
