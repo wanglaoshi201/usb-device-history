@@ -330,11 +330,16 @@ impl ScanTempDir {
         // WAL/SHM/回滚日志与主库保持同名，SQLite 打开副本时会自动识别。
         for suffix in ["-wal", "-shm", "-journal"] {
             let sidecar = append_suffix(source, suffix);
-            if sidecar.is_file() {
-                fs::copy(
-                    &sidecar,
-                    directory.join(sidecar.file_name().unwrap_or_default()),
-                )?;
+            match fs::metadata(&sidecar) {
+                Ok(metadata) if metadata.is_file() => {
+                    fs::copy(
+                        &sidecar,
+                        directory.join(sidecar.file_name().unwrap_or_default()),
+                    )?;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(destination)

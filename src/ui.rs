@@ -16,7 +16,9 @@ use windows::core::{Error, PCWSTR, Result, w};
 use crate::ScanReport;
 use crate::app::SourceState;
 use crate::filter::HistoryFilter;
-use crate::presentation::{browser_scan_summary, network_scan_summary, usb_scan_summary};
+use crate::presentation::{
+    browser_scan_summary, network_scan_summary, source_status_text, usb_scan_summary,
+};
 
 mod tables;
 use tables::{
@@ -527,12 +529,22 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                 .report
                 .as_ref()
                 .map(|report| {
+                    let source_lines = report
+                        .usb
+                        .sources
+                        .iter()
+                        .chain(report.network.sources.iter())
+                        .chain(report.browser.sources.iter())
+                        .map(source_status_text)
+                        .collect::<Vec<_>>()
+                        .join("\r\n");
                     format!(
-                        "{}\r\n{}\r\n{}\r\n\r\n本次总扫描完成时间：{}",
+                        "{}\r\n{}\r\n{}\r\n\r\n本次总扫描完成时间：{}\r\n\r\n数据源状态\r\n{}",
                         usb_scan_summary(&report.usb),
                         network_scan_summary(&report.network),
                         browser_scan_summary(&report.browser),
-                        report.scanned_at.format("%Y-%m-%d %H:%M:%S")
+                        report.scanned_at.format("%Y-%m-%d %H:%M:%S"),
+                        source_lines
                     )
                 })
                 .unwrap_or_else(|| "正在读取本机历史数据……".to_string());

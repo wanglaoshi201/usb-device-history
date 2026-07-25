@@ -7,21 +7,36 @@ use windows::core::PWSTR;
 
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 const ERROR_NO_MORE_ITEMS: i32 = 259;
+const MAX_EVENTS_PER_CHANNEL: usize = 5_000;
+
+/// USB 安装事件读取结果；达到上限时保留已读数据并明确标记截断。
+pub struct InstallTimestampReport {
+    pub timestamps: HashMap<String, DateTime<Utc>>,
+    pub truncated: bool,
+}
+
+struct ChannelTimestampReport {
+    timestamps: HashMap<String, DateTime<Utc>>,
+    truncated: bool,
+}
 
 /// Query Windows Event Logs natively for USB device installation timestamps
 /// No PowerShell or wevtutil spawning - uses Windows API directly
-pub fn get_install_timestamps() -> io::Result<HashMap<String, DateTime<Utc>>> {
+pub fn get_install_timestamps() -> io::Result<InstallTimestampReport> {
     let mut timestamps = HashMap::new();
     let driver = query_driver_frameworks_log();
     let system = query_system_log();
 
     match (driver, system) {
         (Ok(driver_times), Ok(system_times)) => {
-            timestamps.extend(driver_times);
-            for (key, time) in system_times {
+            timestamps.extend(driver_times.timestamps);
+            for (key, time) in system_times.timestamps {
                 timestamps.entry(key).or_insert(time);
             }
-            Ok(timestamps)
+            Ok(InstallTimestampReport {
+                timestamps,
+                truncated: driver_times.truncated || system_times.truncated,
+            })
         }
         (Err(driver_error), Err(system_error)) => Err(io::Error::new(
             choose_error_kind(&driver_error, &system_error),
@@ -48,177 +63,112 @@ fn windows_error(context: &str, error: windows::core::Error) -> io::Error {
 }
 
 /// Query the DriverFrameworks-UserMode operational log.
-fn query_driver_frameworks_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
-    let mut timestamps = HashMap::new();
-
-    let channel = "Microsoft-Windows-DriverFrameworks-UserMode/Operational";
-
-    // Open event log channel
-    let channel_wide: Vec<u16> = channel.encode_utf16().chain(std::iter::once(0)).collect();
-    let h_log = unsafe {
-        EvtOpenLog(
-            None,
-            PWSTR(channel_wide.as_ptr() as *mut u16),
-            0x1, // EvtOpenChannelPath
-        )
-    }
-    .map_err(|error| windows_error("Failed to open DriverFrameworks log", error))?;
-
-    // Query for recent events
-    let query = "*[System/EventID=2003]"; // Device installation events
-    let query_wide: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let h_results = unsafe {
-        EvtQuery(
-            None,
-            PWSTR(channel_wide.as_ptr() as *mut u16),
-            PWSTR(query_wide.as_ptr() as *mut u16),
-            0x200, // EvtQueryReverseDirection (newest first)
-        )
-    }
-    .map_err(|e| {
-        unsafe {
-            let _ = EvtClose(h_log);
-        }
-        windows_error("Failed to query DriverFrameworks events", e)
-    })?;
-
-    // Read events
-    let mut event_handles: Vec<isize> = vec![0; 100];
-    let mut returned = 0u32;
-
-    unsafe {
-        match EvtNext(
-            h_results,
-            event_handles.as_mut_slice(),
-            3000, // 3 second timeout
-            0,
-            &mut returned,
-        ) {
-            Ok(()) => {
-                let mut parse_error = None;
-                for raw_handle in event_handles.into_iter().take(returned as usize) {
-                    let h_event = EVT_HANDLE(raw_handle);
-                    match parse_event(&h_event) {
-                        Ok((device_id, time)) => {
-                            timestamps.insert(device_id, time);
-                        }
-                        Err(error) => {
-                            parse_error.get_or_insert(error);
-                        }
-                    }
-                    let _ = EvtClose(h_event);
-                }
-                if let Some(error) = parse_error {
-                    let _ = EvtClose(h_results);
-                    let _ = EvtClose(h_log);
-                    return Err(error);
-                }
-            }
-            Err(error) if win32_code(&error) == ERROR_NO_MORE_ITEMS => {}
-            Err(error) => {
-                let _ = EvtClose(h_results);
-                let _ = EvtClose(h_log);
-                return Err(windows_error(
-                    "Failed to read DriverFrameworks events",
-                    error,
-                ));
-            }
-        }
-
-        let _ = EvtClose(h_results);
-        let _ = EvtClose(h_log);
-    }
-
-    Ok(timestamps)
+fn query_driver_frameworks_log() -> io::Result<ChannelTimestampReport> {
+    query_channel(
+        "Microsoft-Windows-DriverFrameworks-UserMode/Operational",
+        "*[System/EventID=2003]",
+        "DriverFrameworks USB events",
+    )
 }
 
 /// Query the System log for USB events.
-fn query_system_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
+fn query_system_log() -> io::Result<ChannelTimestampReport> {
+    query_channel(
+        "System",
+        "*[System/Provider[@Name='Microsoft-Windows-Kernel-PnP'] and System/EventID=400]",
+        "System USB events",
+    )
+}
+
+fn query_channel(channel: &str, query: &str, context: &str) -> io::Result<ChannelTimestampReport> {
     let mut timestamps = HashMap::new();
-
-    let channel = "System";
-
-    // Open event log channel
-    let channel_wide: Vec<u16> = channel.encode_utf16().chain(std::iter::once(0)).collect();
-    let h_log = unsafe { EvtOpenLog(None, PWSTR(channel_wide.as_ptr() as *mut u16), 0x1) }
-        .map_err(|error| windows_error("Failed to open System log", error))?;
-
-    // Query for USB-related events
-    let query = "*[System/Provider[@Name='Microsoft-Windows-Kernel-PnP'] and System/EventID=400]";
-    let query_wide: Vec<u16> = query.encode_utf16().chain(std::iter::once(0)).collect();
-
-    let h_results = unsafe {
+    let mut channel_wide = channel
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut query_wide = query
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let results = unsafe {
         EvtQuery(
             None,
-            PWSTR(channel_wide.as_ptr() as *mut u16),
-            PWSTR(query_wide.as_ptr() as *mut u16),
-            0x200,
+            PWSTR(channel_wide.as_mut_ptr()),
+            PWSTR(query_wide.as_mut_ptr()),
+            0x201, // EvtQueryChannelPath | EvtQueryReverseDirection
         )
     }
-    .map_err(|e| {
-        unsafe {
-            let _ = EvtClose(h_log);
+    .map_err(|error| windows_error(&format!("Failed to query {context}"), error))?;
+
+    let mut processed = 0usize;
+    let mut truncated = false;
+    let result = loop {
+        if processed >= MAX_EVENTS_PER_CHANNEL {
+            truncated = true;
+            break Ok(());
         }
-        windows_error("Failed to query System events", e)
-    })?;
-
-    // Read events
-    let mut event_handles: Vec<isize> = vec![0; 200];
-    let mut returned = 0u32;
-
-    unsafe {
-        match EvtNext(
-            h_results,
-            event_handles.as_mut_slice(),
-            3000,
-            0,
-            &mut returned,
-        ) {
+        let mut handles = [0isize; 64];
+        let mut returned = 0u32;
+        match unsafe { EvtNext(results, &mut handles, 0, 0, &mut returned) } {
             Ok(()) => {
                 let mut parse_error = None;
-                for raw_handle in event_handles.into_iter().take(returned as usize) {
-                    let h_event = EVT_HANDLE(raw_handle);
-                    match parse_event(&h_event) {
-                        Ok((device_id, time)) => {
+                for raw_handle in handles.into_iter().take(returned as usize) {
+                    processed += 1;
+                    let event = EVT_HANDLE(raw_handle);
+                    match parse_event(&event) {
+                        Ok(Some((device_id, time))) => {
                             timestamps.entry(device_id).or_insert(time);
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             parse_error.get_or_insert(error);
                         }
                     }
-                    let _ = EvtClose(h_event);
+                    unsafe {
+                        let _ = EvtClose(event);
+                    }
                 }
                 if let Some(error) = parse_error {
-                    let _ = EvtClose(h_results);
-                    let _ = EvtClose(h_log);
-                    return Err(error);
+                    break Err(error);
                 }
             }
-            Err(error) if win32_code(&error) == ERROR_NO_MORE_ITEMS => {}
+            Err(error) if win32_code(&error) == ERROR_NO_MORE_ITEMS => break Ok(()),
             Err(error) => {
-                let _ = EvtClose(h_results);
-                let _ = EvtClose(h_log);
-                return Err(windows_error("Failed to read System USB events", error));
+                break Err(windows_error(&format!("Failed to read {context}"), error));
             }
         }
-
-        let _ = EvtClose(h_results);
-        let _ = EvtClose(h_log);
+    };
+    unsafe {
+        let _ = EvtClose(results);
     }
-
-    Ok(timestamps)
+    result?;
+    Ok(ChannelTimestampReport {
+        timestamps,
+        truncated,
+    })
 }
 
-/// Parse an event to extract VID/PID and timestamp
-fn parse_event(h_event: &EVT_HANDLE) -> io::Result<(String, DateTime<Utc>)> {
-    let xml = render_event_xml(h_event)?;
-    let device_id = extract_device_id_from_xml(&xml).ok_or_else(|| {
+/// 将事件 XML 转换成 USB 安装时间；通用 PnP 通道里的非 USB 事件正常跳过。
+pub fn parse_install_event_xml(xml: &str) -> io::Result<Option<(String, DateTime<Utc>)>> {
+    let normalized = xml.to_ascii_uppercase();
+    let looks_like_usb = normalized.contains(r"USB\")
+        || normalized.contains("USBSTOR")
+        || normalized.contains("VID_");
+    if !looks_like_usb {
+        return Ok(None);
+    }
+    let device_id = extract_device_id_from_xml(xml).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "USB 事件缺少可识别的设备实例")
     })?;
-    let timestamp = extract_timestamp_from_xml(&xml)
+    let timestamp = extract_timestamp_from_xml(xml)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "USB 事件缺少有效时间"))?;
-    Ok((device_id, timestamp))
+    Ok(Some((device_id, timestamp)))
+}
+
+/// Parse an event to extract VID/PID and timestamp.
+fn parse_event(h_event: &EVT_HANDLE) -> io::Result<Option<(String, DateTime<Utc>)>> {
+    let xml = render_event_xml(h_event)?;
+    parse_install_event_xml(&xml)
 }
 
 fn render_event_xml(h_event: &EVT_HANDLE) -> io::Result<String> {

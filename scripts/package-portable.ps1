@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 $projectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $output = [System.IO.Path]::GetFullPath($OutputDirectory)
 $projectPrefix = $projectRoot.TrimEnd("\") + "\"
-if ($output -ne $projectRoot -and -not $output.StartsWith($projectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+if (-not $output.StartsWith($projectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Output directory must be inside the project: $output"
 }
 

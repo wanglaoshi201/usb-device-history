@@ -81,6 +81,15 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) {
         }
         return;
     }
+    if header.code == LVN_ITEMCHANGED
+        && (header.hwndFrom == state.list || header.hwndFrom == state.browser_list)
+    {
+        let notification = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+        if notification.iItem >= 0 && notification.uNewState & LVIS_SELECTED.0 != 0 {
+            unsafe { show_selected_details(state, notification.iItem as usize) };
+        }
+        return;
+    }
     if header.hwndFrom != state.browser_list || header.code != LVN_GETDISPINFOW {
         return;
     }
@@ -102,6 +111,72 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) {
         return;
     };
     unsafe { copy_to_list_buffer(&display.item, value) };
+}
+
+/// 选择记录后显示未截断的关键字段、原始来源和对应判读提示。
+unsafe fn show_selected_details(state: &WindowState, row: usize) {
+    let Some(report) = state.report.as_ref() else {
+        return;
+    };
+    let text = match state.page {
+        Page::Usb => report
+            .usb
+            .devices
+            .iter()
+            .filter(|device| state.filter.matches_usb(device))
+            .nth(row)
+            .map(|device| {
+                let values = usb_row_values(device);
+                format!(
+                    "设备名称：{}\r\n类别：{}\r\nVID:PID：{}\r\n序列号：{}\r\n厂商：{}\r\n安装时间：{}\r\n时间来源：{}\r\n注册表设备标识：{}\r\n\r\n判读提示：这是设备库存和可归属的安装时间，不代表系统完整保存了每次插入或拔出。",
+                    values[1],
+                    values[0],
+                    values[2],
+                    values[3],
+                    values[4],
+                    values[5],
+                    values[6],
+                    device.vendor_product
+                )
+            }),
+        Page::Network => report
+            .network
+            .events
+            .iter()
+            .filter(|event| state.filter.matches_network(event))
+            .nth(row)
+            .map(|event| {
+                let values = network_row_values(event);
+                format!(
+                    "时间：{}\r\n类型：{}\r\n状态：{}\r\n网络名称 / SSID：{}\r\n网卡 / 说明：{}\r\n原因：{}\r\n接口 GUID：{}\r\n事件通道：{}\r\n事件 ID：{}\r\n\r\n判读提示：NetworkProfile 不能可靠区分有线、无线或 VPN，因此统一标为“有线/系统网络”。",
+                    values[0],
+                    values[1],
+                    values[2],
+                    values[3],
+                    values[4],
+                    values[5],
+                    event.interface_guid.as_deref().unwrap_or("—"),
+                    event.channel,
+                    event.event_id
+                )
+            }),
+        Page::Browser => state
+            .browser_indices
+            .borrow()
+            .get(row)
+            .and_then(|index| report.browser.visits.get(*index))
+            .map(|visit| {
+                let values = browser_row_values(visit);
+                format!(
+                    "访问时间：{}\r\n浏览器：{}\r\n配置：{}\r\n页面标题：{}\r\n域名：{}\r\n完整 URL：{}\r\n来源：{}\r\n\r\n判读提示：浏览器记录不能证明网页已成功加载；断网或加载失败时可能留痕，也可能不留痕。",
+                    values[0], values[1], values[2], values[3], values[4], values[5], values[6]
+                )
+            }),
+        _ => None,
+    };
+    if let Some(text) = text {
+        let _ = set_text(state.details, &text);
+    }
 }
 
 unsafe fn sort_current_page(state: &mut WindowState, column: usize) {

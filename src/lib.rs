@@ -83,12 +83,22 @@ pub fn collect_usb_report() -> UsbScanReport {
     }
 
     match eventlog::get_install_timestamps() {
-        Ok(timestamps) => {
-            apply_install_times(&mut devices, &timestamps, "USB 事件日志");
-            sources.push(status_from_count(
-                "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
-                timestamps.len(),
-            ));
+        Ok(report) => {
+            apply_install_times(&mut devices, &report.timestamps, "USB 事件日志");
+            sources.push(if report.truncated {
+                SourceStatus {
+                    name: "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
+                    state: SourceState::Failed,
+                    detail: Some(
+                        "每个通道最多读取最新 5000 条候选事件，本次结果已达到上限".to_string(),
+                    ),
+                }
+            } else {
+                status_from_count(
+                    "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
+                    report.timestamps.len(),
+                )
+            });
         }
         Err(error) => sources.push(SourceStatus::from_io_error(
             "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
