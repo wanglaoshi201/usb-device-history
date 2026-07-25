@@ -72,6 +72,11 @@ pub struct NetworkScanReport {
     pub sources: Vec<SourceStatus>,
 }
 
+struct ChannelEvents {
+    events: Vec<NetworkEvent>,
+    rejected: usize,
+}
+
 impl NetworkScanReport {
     pub fn is_partial(&self) -> bool {
         self.sources.iter().any(SourceStatus::is_partial)
@@ -82,16 +87,20 @@ impl NetworkScanReport {
 pub fn collect_network_report() -> NetworkScanReport {
     let specifications = [
         (
-            "WLAN-AutoConfig 日志",
+            "WLAN-AutoConfig（Microsoft-Windows-WLAN-AutoConfig/Operational）",
             WLAN_CHANNEL,
             "*[System[(EventID=8001 or EventID=8002 or EventID=8003)]]",
         ),
         (
-            "NetworkProfile 日志",
+            "NetworkProfile（Microsoft-Windows-NetworkProfile/Operational）",
             NETWORK_PROFILE_CHANNEL,
             "*[System[(EventID=10000 or EventID=10001)]]",
         ),
-        ("NlaSvc 日志", NLA_CHANNEL, "*[System[(EventID=4205)]]"),
+        (
+            "NlaSvc（Microsoft-Windows-NlaSvc/Operational）",
+            NLA_CHANNEL,
+            "*[System[(EventID=4205)]]",
+        ),
     ];
     let mut events = Vec::new();
     let mut sources = Vec::new();
@@ -99,15 +108,26 @@ pub fn collect_network_report() -> NetworkScanReport {
     for (name, channel, query) in specifications {
         match query_channel(channel, query) {
             Ok(channel_events) => {
-                sources.push(SourceStatus::new(
-                    name,
-                    if channel_events.is_empty() {
-                        SourceState::Empty
-                    } else {
-                        SourceState::Available
-                    },
-                ));
-                events.extend(channel_events);
+                sources.push(if channel_events.rejected > 0 {
+                    SourceStatus {
+                        name,
+                        state: SourceState::Failed,
+                        detail: Some(format!(
+                            "{} 条事件无法呈现或解析，已显示其余可读记录",
+                            channel_events.rejected
+                        )),
+                    }
+                } else {
+                    SourceStatus::new(
+                        name,
+                        if channel_events.events.is_empty() {
+                            SourceState::Empty
+                        } else {
+                            SourceState::Available
+                        },
+                    )
+                });
+                events.extend(channel_events.events);
             }
             Err(error) => sources.push(SourceStatus::from_io_error(name, &error)),
         }
@@ -172,7 +192,7 @@ pub fn parse_network_event_xml(channel: &'static str, xml: &str) -> Option<Netwo
     })
 }
 
-fn query_channel(channel: &'static str, query: &str) -> io::Result<Vec<NetworkEvent>> {
+fn query_channel(channel: &'static str, query: &str) -> io::Result<ChannelEvents> {
     let mut channel_wide = wide(channel);
     let mut query_wide = wide(query);
     let results = unsafe {
@@ -192,8 +212,9 @@ fn query_channel(channel: &'static str, query: &str) -> io::Result<Vec<NetworkEv
     result
 }
 
-fn read_query_results(results: EVT_HANDLE, channel: &'static str) -> io::Result<Vec<NetworkEvent>> {
+fn read_query_results(results: EVT_HANDLE, channel: &'static str) -> io::Result<ChannelEvents> {
     let mut events = Vec::new();
+    let mut rejected = 0;
     while events.len() < MAX_EVENTS_PER_CHANNEL {
         let mut handles = [0isize; 64];
         let mut returned = 0u32;
@@ -205,10 +226,12 @@ fn read_query_results(results: EVT_HANDLE, channel: &'static str) -> io::Result<
 
         for raw_handle in handles.into_iter().take(returned as usize) {
             let event_handle = EVT_HANDLE(raw_handle);
-            if let Ok(xml) = render_event_xml(event_handle) {
-                if let Some(event) = parse_network_event_xml(channel, &xml) {
-                    events.push(event);
-                }
+            match render_event_xml(event_handle) {
+                Ok(xml) => match parse_network_event_xml(channel, &xml) {
+                    Some(event) => events.push(event),
+                    None => rejected += 1,
+                },
+                Err(_) => rejected += 1,
             }
             unsafe {
                 let _ = EvtClose(event_handle);
@@ -218,7 +241,7 @@ fn read_query_results(results: EVT_HANDLE, channel: &'static str) -> io::Result<
             }
         }
     }
-    Ok(events)
+    Ok(ChannelEvents { events, rejected })
 }
 
 fn render_event_xml(event: EVT_HANDLE) -> io::Result<String> {

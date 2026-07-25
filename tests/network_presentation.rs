@@ -30,7 +30,7 @@ fn formats_network_timeline_row() {
     assert_eq!(row[3], "办公室 Wi-Fi");
     assert_eq!(row[4], "Intel Wi-Fi");
     assert_eq!(row[5], "无可见接入点（代码 229396）");
-    assert_eq!(row[6], "WLAN-AutoConfig / 8002");
+    assert_eq!(row[6], "WLAN-AutoConfig / 8002 / {wifi-guid}");
 }
 
 #[test]
@@ -45,6 +45,6 @@ fn summarizes_network_counts_and_partial_state() {
 
     let summary = network_scan_summary(&report);
     assert!(summary.contains("无线 1 条"));
-    assert!(summary.contains("共 1 条"));
-    assert!(summary.contains("部分数据源读取失败"));
+    assert!(summary.contains("当前已读取 1 条"));
+    assert!(summary.contains("无法确认完整总数"));
 }

@@ -157,6 +157,14 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                limits.ptMinTrackSize.x = 800;
+                limits.ptMinTrackSize.y = 560;
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             if let Some(state) = unsafe { window_state(window) } {
                 let id = (wparam.0 & 0xffff) as i32;
@@ -206,12 +214,12 @@ unsafe extern "system" fn window_proc(
 unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let nav_buttons = [
         unsafe { create_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
-        unsafe { create_button(parent, ID_NAV_USB, w!("USB 记录"))? },
+        unsafe { create_button(parent, ID_NAV_USB, w!("USB 设备"))? },
         unsafe { create_button(parent, ID_NAV_NETWORK, w!("网络记录"))? },
         unsafe { create_button(parent, ID_NAV_BROWSER, w!("浏览器记录"))? },
         unsafe { create_button(parent, ID_NAV_SOURCES, w!("数据源说明"))? },
     ];
-    let title = unsafe { create_static(parent, w!("USB 插拔历史"))? };
+    let title = unsafe { create_static(parent, w!("USB 设备历史"))? };
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
     let admin_rescan = unsafe { create_button(parent, ID_ADMIN_RESCAN, w!("管理员重扫"))? };
     let _ = unsafe { ShowWindow(admin_rescan, SW_HIDE) };
@@ -520,17 +528,18 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                 .as_ref()
                 .map(|report| {
                     format!(
-                        "{}\r\n{}\r\n{}",
+                        "{}\r\n{}\r\n{}\r\n\r\n本次总扫描完成时间：{}",
                         usb_scan_summary(&report.usb),
                         network_scan_summary(&report.network),
-                        browser_scan_summary(&report.browser)
+                        browser_scan_summary(&report.browser),
+                        report.scanned_at.format("%Y-%m-%d %H:%M:%S")
                     )
                 })
                 .unwrap_or_else(|| "正在读取本机历史数据……".to_string());
             let _ = set_text(state.placeholder, &text);
         }
         Page::Usb => {
-            let _ = set_text(state.title, "USB 插拔历史");
+            let _ = set_text(state.title, "USB 设备历史（非完整插拔日志）");
             if let Some(report) = state.report.as_ref() {
                 unsafe { render_usb_report(state, &report.usb) };
             }

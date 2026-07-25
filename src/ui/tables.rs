@@ -30,7 +30,7 @@ pub(super) const NETWORK_COLUMNS: [(&str, i32); 7] = [
     ("网络名称 / SSID", 155),
     ("网卡 / 说明", 175),
     ("失败或断开原因", 200),
-    ("来源", 145),
+    ("来源 / 接口 GUID", 240),
 ];
 pub(super) const BROWSER_COLUMNS: [(&str, i32); 7] = [
     ("访问时间", 145),
@@ -275,6 +275,10 @@ pub(super) unsafe fn render_browser_report(state: &WindowState, report: &Browser
         "判读提示：该记录表示浏览器曾把地址写入历史；断网、加载失败或跳转中断时是否留痕取决于浏览器和失败阶段。"
             .to_string(),
     );
+    details.push(
+        "读取提示：浏览器运行时会复制数据库及 WAL/SHM 辅助文件；这不是原子取证快照，极近期记录可能发生变化。"
+            .to_string(),
+    );
     let _ = set_text(state.details, &details.join("\r\n"));
     let _ = set_text(
         state.status,
@@ -287,7 +291,14 @@ pub(super) unsafe fn render_browser_report(state: &WindowState, report: &Browser
 }
 
 pub(super) unsafe fn render_source_details(state: &WindowState, report: &ScanReport) {
-    let mut lines = vec!["USB 数据源".to_string()];
+    let mut lines = vec![
+        format!(
+            "本次扫描完成时间：{}",
+            report.scanned_at.format("%Y-%m-%d %H:%M:%S")
+        ),
+        String::new(),
+        "USB 数据源".to_string(),
+    ];
     lines.extend(report.usb.sources.iter().map(source_status_text));
     lines.push(String::new());
     lines.push("网络数据源".to_string());

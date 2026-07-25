@@ -82,3 +82,18 @@ fn keeps_merging_after_the_later_record_is_selected() {
 
     assert_eq!(normalized.len(), 1);
 }
+
+#[test]
+fn does_not_merge_empty_serials_or_different_vid_pid() {
+    let empty_serials = normalize_devices(vec![
+        device("VID_0781&PID_5591", "", "设备一", Some("0781")),
+        device("VID_0951&PID_5591", "", "设备二", Some("0951")),
+    ]);
+    assert_eq!(empty_serials.len(), 2);
+
+    let reused_serial = normalize_devices(vec![
+        device("VID_0781&PID_5591", "SERIAL", "设备一", Some("0781")),
+        device("VID_0951&PID_5591", "SERIAL", "设备二", Some("0951")),
+    ]);
+    assert_eq!(reused_serial.len(), 2);
+}

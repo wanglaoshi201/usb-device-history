@@ -60,7 +60,7 @@ fn summarizes_scan_counts_and_partial_state() {
     };
 
     let summary = usb_scan_summary(&report);
-    assert!(summary.contains("发现 1 个 USB 设备"));
+    assert!(summary.contains("当前已读取 1 个 USB 设备"));
     assert!(summary.contains("当前可移动盘 1 个"));
-    assert!(summary.contains("部分数据源读取失败"));
+    assert!(summary.contains("无法确认完整总数"));
 }

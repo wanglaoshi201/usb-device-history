@@ -5,6 +5,9 @@ use std::io;
 use windows::Win32::System::EventLog::*;
 use windows::core::PWSTR;
 
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+const ERROR_NO_MORE_ITEMS: i32 = 259;
+
 /// Query Windows Event Logs natively for USB device installation timestamps
 /// No PowerShell or wevtutil spawning - uses Windows API directly
 pub fn get_install_timestamps() -> io::Result<HashMap<String, DateTime<Utc>>> {
@@ -13,21 +16,18 @@ pub fn get_install_timestamps() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let system = query_system_log();
 
     match (driver, system) {
+        (Ok(driver_times), Ok(system_times)) => {
+            timestamps.extend(driver_times);
+            for (key, time) in system_times {
+                timestamps.entry(key).or_insert(time);
+            }
+            Ok(timestamps)
+        }
         (Err(driver_error), Err(system_error)) => Err(io::Error::new(
             choose_error_kind(&driver_error, &system_error),
             format!("{driver_error}; {system_error}"),
         )),
-        (driver, system) => {
-            if let Ok(driver_times) = driver {
-                timestamps.extend(driver_times);
-            }
-            if let Ok(system_times) = system {
-                for (key, time) in system_times {
-                    timestamps.entry(key).or_insert(time);
-                }
-            }
-            Ok(timestamps)
-        }
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
     }
 }
 
@@ -88,21 +88,41 @@ fn query_driver_frameworks_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let mut returned = 0u32;
 
     unsafe {
-        if EvtNext(
+        match EvtNext(
             h_results,
             event_handles.as_mut_slice(),
             3000, // 3 second timeout
             0,
             &mut returned,
-        )
-        .is_ok()
-        {
-            for i in 0..returned as usize {
-                let h_event = EVT_HANDLE(event_handles[i]);
-                if let Some((vid_pid, time)) = parse_event(&h_event) {
-                    timestamps.insert(vid_pid, time);
+        ) {
+            Ok(()) => {
+                let mut parse_error = None;
+                for raw_handle in event_handles.into_iter().take(returned as usize) {
+                    let h_event = EVT_HANDLE(raw_handle);
+                    match parse_event(&h_event) {
+                        Ok((device_id, time)) => {
+                            timestamps.insert(device_id, time);
+                        }
+                        Err(error) => {
+                            parse_error.get_or_insert(error);
+                        }
+                    }
+                    let _ = EvtClose(h_event);
                 }
-                let _ = EvtClose(h_event);
+                if let Some(error) = parse_error {
+                    let _ = EvtClose(h_results);
+                    let _ = EvtClose(h_log);
+                    return Err(error);
+                }
+            }
+            Err(error) if win32_code(&error) == ERROR_NO_MORE_ITEMS => {}
+            Err(error) => {
+                let _ = EvtClose(h_results);
+                let _ = EvtClose(h_log);
+                return Err(windows_error(
+                    "Failed to read DriverFrameworks events",
+                    error,
+                ));
             }
         }
 
@@ -148,21 +168,38 @@ fn query_system_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let mut returned = 0u32;
 
     unsafe {
-        if EvtNext(
+        match EvtNext(
             h_results,
             event_handles.as_mut_slice(),
             3000,
             0,
             &mut returned,
-        )
-        .is_ok()
-        {
-            for i in 0..returned as usize {
-                let h_event = EVT_HANDLE(event_handles[i]);
-                if let Some((vid_pid, time)) = parse_event(&h_event) {
-                    timestamps.entry(vid_pid).or_insert(time);
+        ) {
+            Ok(()) => {
+                let mut parse_error = None;
+                for raw_handle in event_handles.into_iter().take(returned as usize) {
+                    let h_event = EVT_HANDLE(raw_handle);
+                    match parse_event(&h_event) {
+                        Ok((device_id, time)) => {
+                            timestamps.entry(device_id).or_insert(time);
+                        }
+                        Err(error) => {
+                            parse_error.get_or_insert(error);
+                        }
+                    }
+                    let _ = EvtClose(h_event);
                 }
-                let _ = EvtClose(h_event);
+                if let Some(error) = parse_error {
+                    let _ = EvtClose(h_results);
+                    let _ = EvtClose(h_log);
+                    return Err(error);
+                }
+            }
+            Err(error) if win32_code(&error) == ERROR_NO_MORE_ITEMS => {}
+            Err(error) => {
+                let _ = EvtClose(h_results);
+                let _ = EvtClose(h_log);
+                return Err(windows_error("Failed to read System USB events", error));
             }
         }
 
@@ -174,47 +211,59 @@ fn query_system_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
 }
 
 /// Parse an event to extract VID/PID and timestamp
-fn parse_event(h_event: &EVT_HANDLE) -> Option<(String, DateTime<Utc>)> {
+fn parse_event(h_event: &EVT_HANDLE) -> io::Result<(String, DateTime<Utc>)> {
+    let xml = render_event_xml(h_event)?;
+    let device_id = extract_device_id_from_xml(&xml).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "USB 事件缺少可识别的设备实例")
+    })?;
+    let timestamp = extract_timestamp_from_xml(&xml)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "USB 事件缺少有效时间"))?;
+    Ok((device_id, timestamp))
+}
+
+fn render_event_xml(h_event: &EVT_HANDLE) -> io::Result<String> {
     unsafe {
-        // Get event as XML
-        let mut buffer = vec![0u8; 8192];
+        let mut buffer = vec![0u16; 4096];
         let mut used = 0u32;
         let mut property_count = 0u32;
-
-        if EvtRender(
+        let first = EvtRender(
             None,
             *h_event,
             1, // EvtRenderEventXml
-            buffer.len() as u32,
-            Some(buffer.as_mut_ptr() as *mut _),
+            (buffer.len() * std::mem::size_of::<u16>()) as u32,
+            Some(buffer.as_mut_ptr().cast()),
             &mut used,
             &mut property_count,
-        )
-        .is_err()
-        {
-            return None;
+        );
+        if let Err(error) = first {
+            if win32_code(&error) != ERROR_INSUFFICIENT_BUFFER {
+                return Err(windows_error("Failed to render USB event", error));
+            }
+            buffer.resize(used as usize / std::mem::size_of::<u16>() + 1, 0);
+            EvtRender(
+                None,
+                *h_event,
+                1,
+                (buffer.len() * std::mem::size_of::<u16>()) as u32,
+                Some(buffer.as_mut_ptr().cast()),
+                &mut used,
+                &mut property_count,
+            )
+            .map_err(|error| windows_error("Failed to render USB event", error))?;
         }
-
-        // Convert to string (UTF-16)
-        let xml_slice =
-            std::slice::from_raw_parts(buffer.as_ptr() as *const u16, (used as usize) / 2);
-        let xml = String::from_utf16_lossy(xml_slice);
-
-        // Extract VID/PID from XML
-        let vid_pid = extract_vid_pid_from_xml(&xml)?;
-
-        // Extract timestamp
-        let timestamp = extract_timestamp_from_xml(&xml)?;
-
-        Some((vid_pid, timestamp))
+        let length = used as usize / std::mem::size_of::<u16>();
+        Ok(String::from_utf16_lossy(&buffer[..length])
+            .trim_end_matches('\0')
+            .to_string())
     }
 }
 
-/// Extract VID_XXXX&PID_XXXX from event XML
-fn extract_vid_pid_from_xml(xml: &str) -> Option<String> {
+/// 尽可能保留设备实例序列号；没有序列号时由上层仅在 VID/PID 唯一时回退。
+fn extract_device_id_from_xml(xml: &str) -> Option<String> {
+    let normalized = xml.to_ascii_uppercase();
     // Look for VID_ pattern
-    if let Some(start) = xml.find("VID_") {
-        let after_vid = &xml[start..];
+    if let Some(start) = normalized.find("VID_") {
+        let after_vid = &normalized[start..];
 
         // Find PID_ after VID_
         if let Some(pid_pos) = after_vid.find("PID_") {
@@ -224,18 +273,36 @@ fn extract_vid_pid_from_xml(xml: &str) -> Option<String> {
                 if after_vid.len() >= pid_pos + 8 {
                     let after_pid = &after_vid[pid_pos..];
                     let pid = &after_pid[4..8]; // 4 chars after "PID_"
-                    return Some(format!("VID_{}&PID_{}", vid, pid));
+                    let vid_pid = format!("VID_{}&PID_{}", vid, pid);
+                    let serial = after_vid
+                        .find('\\')
+                        .map(|separator| &after_vid[separator + 1..])
+                        .and_then(|value| {
+                            value
+                                .split(['<', '"', '\'', '\r', '\n'])
+                                .next()
+                                .map(str::trim)
+                        })
+                        .filter(|value| !value.is_empty());
+                    return Some(match serial {
+                        Some(serial) => format!(r"{vid_pid}\{serial}"),
+                        None => vid_pid,
+                    });
                 }
             }
         }
     }
 
     // Also check for USBSTOR references
-    if xml.contains("USBSTOR") {
+    if normalized.contains("USBSTOR") {
         return Some("USBSTOR".to_string());
     }
 
     None
+}
+
+fn win32_code(error: &windows::core::Error) -> i32 {
+    (error.code().0 as u32 & 0xffff) as i32
 }
 
 /// Extract timestamp from event XML

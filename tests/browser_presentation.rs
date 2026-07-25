@@ -35,6 +35,18 @@ fn browser_summary_always_contains_evidence_warning() {
     };
 
     let summary = browser_scan_summary(&report);
-    assert!(summary.contains("共 1 条"));
+    assert!(summary.contains("当前已读取 1 条"));
     assert!(summary.contains("不能证明网页已成功加载"));
+}
+
+#[test]
+fn browser_summary_does_not_present_partial_count_as_total() {
+    let report = BrowserScanReport {
+        visits: vec![],
+        sources: vec![SourceStatus::new("Chrome 历史", SourceState::AccessDenied)],
+    };
+
+    let summary = browser_scan_summary(&report);
+    assert!(summary.contains("当前已读取 0 条"));
+    assert!(summary.contains("无法确认完整总数"));
 }

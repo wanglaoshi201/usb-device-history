@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
@@ -7,18 +7,19 @@ use std::io::{self, BufRead, BufReader};
 pub fn parse_setupapi_log() -> io::Result<HashMap<String, DateTime<Utc>>> {
     let log_path = r"C:\Windows\INF\setupapi.dev.log";
     let file = File::open(log_path)?;
-    Ok(parse_setupapi_reader(BufReader::new(file)))
+    parse_setupapi_reader(BufReader::new(file))
 }
 
 /// 解析一个已经打开的 setupapi 日志流。
 ///
 /// 读取器由调用方提供，生产环境传入系统日志文件，测试传入固定样本。
 /// 这个函数只解析内容，不修改日志或设备状态。
-pub fn parse_setupapi_reader(reader: impl BufRead) -> HashMap<String, DateTime<Utc>> {
+pub fn parse_setupapi_reader(reader: impl BufRead) -> io::Result<HashMap<String, DateTime<Utc>>> {
     let mut timestamps = HashMap::new();
     let mut current_device: Option<String> = None;
 
-    for line in reader.lines().filter_map(Result::ok) {
+    for line in reader.lines() {
+        let line = line?;
         let line = line.trim();
         let normalized = line.to_ascii_uppercase();
 
@@ -45,31 +46,24 @@ pub fn parse_setupapi_reader(reader: impl BufRead) -> HashMap<String, DateTime<U
         }
     }
 
-    timestamps
+    Ok(timestamps)
 }
 
 fn extract_device_id(line: &str) -> Option<String> {
-    // Extract VID_XXXX&PID_XXXX from the line
-    if let Some(start) = line.find("VID_") {
-        // Find the end (either backslash or closing bracket)
-        let after_vid = &line[start..];
-        if let Some(end) = after_vid
-            .find(|c| c == '\\' || c == ']' || c == '&' && !after_vid[..20].contains("PID_"))
-        {
-            // Get VID_XXXX&PID_XXXX portion
-            let device_str = &after_vid[..end];
-            if device_str.contains("PID_") {
-                // Extract just VID_XXXX&PID_XXXX
-                if let Some(pid_end) = device_str.find("&PID_") {
-                    if let Some(after_pid) = device_str.get(pid_end + 5..pid_end + 9) {
-                        let vid = &device_str[4..8]; // After "VID_"
-                        return Some(format!("VID_{}&PID_{}", vid, after_pid));
-                    }
-                }
-            }
-        }
-    }
-    None
+    let start = line.find(r"USB\VID_")? + r"USB\".len();
+    let instance = line[start..].split(']').next()?.trim();
+    let mut parts = instance.split('\\');
+    let hardware_id = parts.next()?;
+    let serial = parts.next().filter(|value| !value.is_empty());
+    let vid_start = hardware_id.find("VID_")? + 4;
+    let pid_start = hardware_id.find("PID_")? + 4;
+    let vid = hardware_id.get(vid_start..vid_start + 4)?;
+    let pid = hardware_id.get(pid_start..pid_start + 4)?;
+    let vid_pid = format!("VID_{vid}&PID_{pid}");
+    Some(match serial {
+        Some(serial) => format!(r"{vid_pid}\{serial}"),
+        None => vid_pid,
+    })
 }
 
 fn parse_timestamp(line: &str) -> Option<DateTime<Utc>> {
@@ -88,7 +82,11 @@ fn parse_timestamp(line: &str) -> Option<DateTime<Utc>> {
 
             if let Ok(naive_dt) = NaiveDateTime::parse_from_str(&datetime_str, "%Y-%m-%d %H:%M:%S")
             {
-                return Some(DateTime::from_naive_utc_and_offset(naive_dt, Utc));
+                // SetupAPI 文本日志明确使用本地时间；先按本机时区解释，再统一存为 UTC。
+                return Local
+                    .from_local_datetime(&naive_dt)
+                    .earliest()
+                    .map(|value| value.with_timezone(&Utc));
             }
         }
     }
@@ -104,7 +102,7 @@ mod tests {
         let line = ">>>  [Device Install (Hardware initiated) - USB\\VID_0781&PID_5591\\123456]";
         assert_eq!(
             extract_device_id(line),
-            Some("VID_0781&PID_5591".to_string())
+            Some(r"VID_0781&PID_5591\123456".to_string())
         );
     }
 

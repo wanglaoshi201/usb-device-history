@@ -61,12 +61,12 @@ pub fn source_status_text(status: &SourceStatus) -> String {
 /// 生成 USB 页底部扫描摘要。
 pub fn usb_scan_summary(report: &UsbScanReport) -> String {
     let completeness = if report.is_partial() {
-        "部分数据源读取失败"
+        "部分数据源读取失败，无法确认完整总数"
     } else {
         "数据源读取完成"
     };
     format!(
-        "扫描完成：发现 {} 个 USB 设备，当前可移动盘 {} 个；{}。扫描时间 {}",
+        "扫描完成：当前已读取 {} 个 USB 设备，当前可移动盘 {} 个；{}。扫描时间 {}",
         report.devices.len(),
         report.current_removable_drives.len(),
         completeness,
@@ -106,7 +106,10 @@ pub fn network_row_values(event: &NetworkEvent) -> [String; 7] {
             .clone()
             .unwrap_or_else(|| "—".to_string()),
         reason,
-        format!("{source} / {}", event.event_id),
+        match event.interface_guid.as_deref() {
+            Some(guid) => format!("{source} / {} / {guid}", event.event_id),
+            None => format!("{source} / {}", event.event_id),
+        },
     ]
 }
 
@@ -119,12 +122,12 @@ pub fn network_scan_summary(report: &NetworkScanReport) -> String {
         .count();
     let other = report.events.len() - wireless;
     let completeness = if report.is_partial() {
-        "部分数据源读取失败"
+        "部分数据源读取失败，无法确认完整总数"
     } else {
         "数据源读取完成"
     };
     format!(
-        "网络记录：无线 {} 条，有线/系统 {} 条，共 {} 条；{}。",
+        "网络记录：无线 {} 条，有线/系统 {} 条，当前已读取 {} 条；{}。",
         wireless,
         other,
         report.events.len(),
@@ -156,12 +159,12 @@ pub fn browser_row_values(visit: &BrowserVisit) -> [String; 7] {
 /// 浏览器页始终附带证据边界，避免把落盘历史误判为成功加载证明。
 pub fn browser_scan_summary(report: &BrowserScanReport) -> String {
     let completeness = if report.is_partial() {
-        "部分数据源读取失败"
+        "部分数据源读取失败，无法确认完整总数"
     } else {
         "数据源读取完成"
     };
     format!(
-        "浏览器访问记录共 {} 条；{}。注意：历史记录表示浏览器曾记录该地址，不能证明网页已成功加载。",
+        "浏览器访问记录当前已读取 {} 条；{}。注意：历史记录表示浏览器曾记录该地址，不能证明网页已成功加载。",
         report.visits.len(),
         completeness
     )

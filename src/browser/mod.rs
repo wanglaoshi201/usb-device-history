@@ -43,7 +43,7 @@ pub fn collect_browser_report() -> BrowserScanReport {
     match ie::collect() {
         Ok(ie_visits) => {
             sources.push(status_from_result(
-                "Internet Explorer 历史",
+                "Internet Explorer 历史（URL History COM）",
                 true,
                 ie_visits.len(),
                 Vec::new(),
@@ -51,7 +51,7 @@ pub fn collect_browser_report() -> BrowserScanReport {
             visits.extend(ie_visits);
         }
         Err(error) => sources.push(SourceStatus::from_io_error(
-            "Internet Explorer 历史",
+            "Internet Explorer 历史（URL History COM）",
             &error,
         )),
     }
@@ -60,7 +60,7 @@ pub fn collect_browser_report() -> BrowserScanReport {
         Ok(mut temporary) => {
             let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
             collect_chromium_source(
-                "Chrome 历史",
+                r"Chrome 历史（%LOCALAPPDATA%\Google\Chrome\User Data）",
                 "Chrome",
                 local_app_data
                     .as_ref()
@@ -70,7 +70,7 @@ pub fn collect_browser_report() -> BrowserScanReport {
                 &mut sources,
             );
             collect_chromium_source(
-                "Edge 历史",
+                r"Edge 历史（%LOCALAPPDATA%\Microsoft\Edge\User Data）",
                 "Edge",
                 local_app_data
                     .as_ref()
@@ -87,9 +87,16 @@ pub fn collect_browser_report() -> BrowserScanReport {
                 &mut visits,
                 &mut sources,
             );
+            if let Err(error) = temporary.cleanup() {
+                sources.push(SourceStatus::from_io_error("浏览器临时副本清理", &error));
+            }
         }
         Err(error) => {
-            for name in ["Chrome 历史", "Edge 历史", "Firefox 历史"] {
+            for name in [
+                r"Chrome 历史（%LOCALAPPDATA%\Google\Chrome\User Data）",
+                r"Edge 历史（%LOCALAPPDATA%\Microsoft\Edge\User Data）",
+                r"Firefox 历史（%APPDATA%\Mozilla\Firefox\Profiles）",
+            ] {
                 sources.push(SourceStatus::from_io_error(name, &error));
             }
         }
@@ -176,7 +183,17 @@ fn collect_chromium_source(
         sources.push(SourceStatus::new(source_name, SourceState::Unavailable));
         return;
     };
-    let files = profile_databases(&root, "History");
+    let files = match profile_databases(&root, "History") {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            sources.push(SourceStatus::new(source_name, SourceState::Unavailable));
+            return;
+        }
+        Err(error) => {
+            sources.push(SourceStatus::from_io_error(source_name, &error));
+            return;
+        }
+    };
     let found = !files.is_empty();
     let initial_count = visits.len();
     let mut errors = Vec::new();
@@ -211,12 +228,22 @@ fn collect_firefox_source(
     visits: &mut Vec<BrowserVisit>,
     sources: &mut Vec<SourceStatus>,
 ) {
-    const SOURCE_NAME: &str = "Firefox 历史";
+    const SOURCE_NAME: &str = r"Firefox 历史（%APPDATA%\Mozilla\Firefox\Profiles）";
     let Some(root) = root else {
         sources.push(SourceStatus::new(SOURCE_NAME, SourceState::Unavailable));
         return;
     };
-    let files = profile_databases(&root, "places.sqlite");
+    let files = match profile_databases(&root, "places.sqlite") {
+        Ok(files) => files,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            sources.push(SourceStatus::new(SOURCE_NAME, SourceState::Unavailable));
+            return;
+        }
+        Err(error) => {
+            sources.push(SourceStatus::from_io_error(SOURCE_NAME, &error));
+            return;
+        }
+    };
     let found = !files.is_empty();
     let initial_count = visits.len();
     let mut errors = Vec::new();
@@ -244,19 +271,27 @@ fn collect_firefox_source(
     ));
 }
 
-fn profile_databases(root: &Path, file_name: &str) -> Vec<(String, PathBuf)> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
+fn profile_databases(root: &Path, file_name: &str) -> io::Result<Vec<(String, PathBuf)>> {
+    fs::read_dir(root)?
+        .map(|entry| {
+            let entry = entry?;
             let path = entry.path();
             let database = path.join(file_name);
-            if !database.is_file() {
-                return None;
+            match fs::metadata(&database) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
             }
-            Some((entry.file_name().to_string_lossy().into_owned(), database))
+            Ok(Some((
+                entry.file_name().to_string_lossy().into_owned(),
+                database,
+            )))
+        })
+        .filter_map(|result| match result {
+            Ok(Some(value)) => Some(Ok(value)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
         })
         .collect()
 }
@@ -269,7 +304,7 @@ struct ScanTempDir {
 
 impl ScanTempDir {
     fn new() -> io::Result<Self> {
-        cleanup_abandoned_temp_dirs();
+        cleanup_abandoned_temp_dirs()?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -296,19 +331,28 @@ impl ScanTempDir {
         for suffix in ["-wal", "-shm", "-journal"] {
             let sidecar = append_suffix(source, suffix);
             if sidecar.is_file() {
-                let _ = fs::copy(
+                fs::copy(
                     &sidecar,
                     directory.join(sidecar.file_name().unwrap_or_default()),
-                );
+                )?;
             }
         }
         Ok(destination)
+    }
+
+    /// 显式清理可让调用方把失败显示出来；Drop 仍会在异常路径上再尝试一次。
+    fn cleanup(&mut self) -> io::Result<()> {
+        match fs::remove_dir_all(&self.root) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
 impl Drop for ScanTempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = self.cleanup();
     }
 }
 
@@ -319,12 +363,11 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// 仅删除本程序前次异常退出且进程已不存在的专属目录。
-fn cleanup_abandoned_temp_dirs() {
+fn cleanup_abandoned_temp_dirs() -> io::Result<()> {
     const PREFIX: &str = "local-history-viewer-browser-";
-    let Ok(entries) = fs::read_dir(std::env::temp_dir()) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
+    let entries = fs::read_dir(std::env::temp_dir())?;
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(pid) = name
             .strip_prefix(PREFIX)
@@ -334,9 +377,10 @@ fn cleanup_abandoned_temp_dirs() {
             continue;
         };
         if !process_is_running(pid) {
-            let _ = fs::remove_dir_all(entry.path());
+            fs::remove_dir_all(entry.path())?;
         }
     }
+    Ok(())
 }
 
 fn process_is_running(pid: u32) -> bool {

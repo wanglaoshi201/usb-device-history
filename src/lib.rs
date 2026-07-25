@@ -27,6 +27,7 @@ use network::NetworkScanReport;
 /// 一次完整扫描的结果；各采集器相互独立，失败只影响对应页面。
 #[derive(Debug, Clone)]
 pub struct ScanReport {
+    pub scanned_at: DateTime<Local>,
     pub usb: UsbScanReport,
     pub network: NetworkScanReport,
     pub browser: BrowserScanReport,
@@ -34,10 +35,14 @@ pub struct ScanReport {
 
 /// 顺序读取本机已有记录，避免为首版引入线程池和额外同步状态。
 pub fn collect_scan_report() -> ScanReport {
+    let usb = collect_usb_report();
+    let network = network::collect_network_report();
+    let browser = browser::collect_browser_report();
     ScanReport {
-        usb: collect_usb_report(),
-        network: network::collect_network_report(),
-        browser: browser::collect_browser_report(),
+        scanned_at: Local::now(),
+        usb,
+        network,
+        browser,
     }
 }
 
@@ -46,28 +51,60 @@ pub fn collect_scan_report() -> ScanReport {
 /// 每个数据源独立记录状态；单个来源失败不会丢弃其他来源已经取得的数据。
 pub fn collect_usb_report() -> UsbScanReport {
     let mut sources = Vec::new();
-    let mut devices = registry::collect_devices();
-    sources.push(status_from_count("USB 注册表", devices.len()));
+    let mut devices = match registry::collect_devices() {
+        Ok(devices) => {
+            sources.push(status_from_count(
+                r"USB 注册表（HKLM\SYSTEM\CurrentControlSet\Enum\USB、USBSTOR）",
+                devices.len(),
+            ));
+            devices
+        }
+        Err(error) => {
+            sources.push(SourceStatus::from_io_error(
+                r"USB 注册表（HKLM\SYSTEM\CurrentControlSet\Enum\USB、USBSTOR）",
+                &error,
+            ));
+            Vec::new()
+        }
+    };
 
     match setupapi::parse_setupapi_log() {
         Ok(timestamps) => {
             apply_install_times(&mut devices, &timestamps, "setupapi.dev.log");
-            sources.push(status_from_count("setupapi.dev.log", timestamps.len()));
+            sources.push(status_from_count(
+                r"C:\Windows\INF\setupapi.dev.log",
+                timestamps.len(),
+            ));
         }
-        Err(error) => sources.push(SourceStatus::from_io_error("setupapi.dev.log", &error)),
+        Err(error) => sources.push(SourceStatus::from_io_error(
+            r"C:\Windows\INF\setupapi.dev.log",
+            &error,
+        )),
     }
 
     match eventlog::get_install_timestamps() {
         Ok(timestamps) => {
             apply_install_times(&mut devices, &timestamps, "USB 事件日志");
-            sources.push(status_from_count("USB 事件日志", timestamps.len()));
+            sources.push(status_from_count(
+                "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
+                timestamps.len(),
+            ));
         }
-        Err(error) => sources.push(SourceStatus::from_io_error("USB 事件日志", &error)),
+        Err(error) => sources.push(SourceStatus::from_io_error(
+            "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
+            &error,
+        )),
     }
 
     match mounted::get_mounted_devices() {
-        Ok(mounted) => sources.push(status_from_count("MountedDevices", mounted.len())),
-        Err(error) => sources.push(SourceStatus::from_io_error("MountedDevices", &error)),
+        Ok(mounted) => sources.push(status_from_count(
+            r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
+            mounted.len(),
+        )),
+        Err(error) => sources.push(SourceStatus::from_io_error(
+            r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
+            &error,
+        )),
     }
 
     let current_removable_drives = match wmi_query::get_removable_drives() {
@@ -100,18 +137,39 @@ fn status_from_count(name: &'static str, count: usize) -> SourceStatus {
     )
 }
 
-fn apply_install_times(
+/// 只在设备实例可精确匹配，或 VID/PID 在本次设备列表中唯一时归入安装时间。
+///
+/// 同型号多只设备不能共享仅含 VID/PID 的时间，否则会把一只设备的事件误归给另一只。
+pub fn apply_install_times(
     devices: &mut [UsbDevice],
     timestamps: &HashMap<String, DateTime<Utc>>,
     source: &'static str,
 ) {
+    let mut vid_pid_counts = HashMap::new();
+    for device in devices.iter() {
+        if let (Some(vid), Some(pid)) = (&device.vid, &device.pid) {
+            *vid_pid_counts
+                .entry(format!("VID_{vid}&PID_{pid}"))
+                .or_insert(0usize) += 1;
+        }
+    }
+
     for device in devices {
         if device.install_time.is_some() {
             continue;
         }
         if let (Some(vid), Some(pid)) = (&device.vid, &device.pid) {
-            let key = format!("VID_{vid}&PID_{pid}");
-            if let Some(timestamp) = timestamps.get(&key).copied() {
+            let vid_pid = format!("VID_{vid}&PID_{pid}");
+            let exact_key = format!(
+                r"{vid_pid}\{}",
+                device.serial_number.trim().to_ascii_uppercase()
+            );
+            let timestamp = timestamps.get(&exact_key).copied().or_else(|| {
+                (vid_pid_counts.get(&vid_pid) == Some(&1))
+                    .then(|| timestamps.get(&vid_pid).copied())
+                    .flatten()
+            });
+            if let Some(timestamp) = timestamp {
                 device.install_time = Some(timestamp);
                 device.install_time_source = Some(source);
             }
@@ -135,10 +193,7 @@ pub fn normalize_devices(devices: Vec<UsbDevice>) -> Vec<UsbDevice> {
     while index < result.len() {
         let mut candidate = index + 1;
         while candidate < result.len() {
-            if !serials_match(
-                &result[index].serial_number,
-                &result[candidate].serial_number,
-            ) {
+            if !same_physical_device(&result[index], &result[candidate]) {
                 candidate += 1;
                 continue;
             }
@@ -168,11 +223,24 @@ pub fn normalize_devices(devices: Vec<UsbDevice>) -> Vec<UsbDevice> {
 
 fn serials_match(left: &str, right: &str) -> bool {
     const MIN_PREFIX_LEN: usize = 20;
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return false;
+    }
     if left.len() >= MIN_PREFIX_LEN && right.len() >= MIN_PREFIX_LEN {
         left.starts_with(right) || right.starts_with(left)
     } else {
         left == right
     }
+}
+
+fn same_physical_device(left: &UsbDevice, right: &UsbDevice) -> bool {
+    let identifiers_compatible = match (&left.vid, &left.pid, &right.vid, &right.pid) {
+        (Some(left_vid), Some(left_pid), Some(right_vid), Some(right_pid)) => {
+            left_vid.eq_ignore_ascii_case(right_vid) && left_pid.eq_ignore_ascii_case(right_pid)
+        }
+        _ => true,
+    };
+    identifiers_compatible && serials_match(&left.serial_number, &right.serial_number)
 }
 
 fn name_quality(device: &UsbDevice) -> usize {

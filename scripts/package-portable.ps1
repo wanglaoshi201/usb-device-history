@@ -7,7 +7,8 @@ $ErrorActionPreference = "Stop"
 # 发布目录固定在项目下；脚本只覆盖同名构建产物，不触碰用户数据。
 $projectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $output = [System.IO.Path]::GetFullPath($OutputDirectory)
-if (-not $output.StartsWith($projectRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+$projectPrefix = $projectRoot.TrimEnd("\") + "\"
+if ($output -ne $projectRoot -and -not $output.StartsWith($projectPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Output directory must be inside the project: $output"
 }
 
