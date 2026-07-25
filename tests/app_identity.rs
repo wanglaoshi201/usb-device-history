@@ -14,6 +14,18 @@ fn cargo_metadata_declares_release_identity() {
 }
 
 #[test]
+fn windows_resource_declares_exact_release_identity() {
+    let build = read_text("build.rs");
+
+    assert!(build.contains(r#".set("FileDescription", "本机历史记录查看器")"#));
+    assert!(build.contains(r#".set("ProductName", "本机历史记录查看器")"#));
+    assert!(build.contains(r#".set("CompanyName", "王森")"#));
+    assert!(build.contains(r#".set("LegalCopyright", "Copyright © 2026 王森")"#));
+    assert!(build.contains(r#".set("FileVersion", "1.0.0.0")"#));
+    assert!(build.contains(r#".set("ProductVersion", "1.0.0.0")"#));
+}
+
+#[test]
 fn manifest_enables_win7_dpi_and_common_controls() {
     let manifest = read_text("assets/app.manifest");
 
