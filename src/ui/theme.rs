@@ -5,6 +5,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::core::w;
 
+use super::{ID_NAV_BROWSER, ID_NAV_NETWORK, ID_NAV_OVERVIEW, ID_NAV_SOURCES, ID_NAV_USB, Page};
+
 /// Win32 传统桌面布局的逻辑 DPI 基准；Windows 7 不提供逐窗口 DPI API。
 pub(super) const BASE_DPI: u32 = 96;
 
@@ -58,6 +60,23 @@ pub(super) fn row_background(index: usize) -> COLORREF {
     }
 }
 
+/// 导航选中态只由当前页面与固定命令 ID 决定，未知命令永不被误标为选中。
+pub(super) fn nav_is_selected(page: Page, command_id: i32) -> bool {
+    matches!(
+        (page, command_id),
+        (Page::Overview, ID_NAV_OVERVIEW)
+            | (Page::Usb, ID_NAV_USB)
+            | (Page::Network, ID_NAV_NETWORK)
+            | (Page::Browser, ID_NAV_BROWSER)
+            | (Page::Sources, ID_NAV_SOURCES)
+    )
+}
+
+/// 已选中行保留系统选择色；其余行才使用应用的浅色交替背景。
+pub(super) fn list_row_color(index: usize, selected: bool) -> Option<COLORREF> {
+    (!selected).then(|| row_background(index))
+}
+
 /// 本模块创建并独占这些 GDI 对象；窗口只借用句柄，释放统一由 `Drop` 完成。
 ///
 /// 字体或画刷对象创建失败会留下空句柄，调用方仍可退回控件默认资源，不阻止程序启动。
@@ -70,6 +89,8 @@ pub(super) struct ThemeResources {
     pub(super) background_brush: HBRUSH,
     pub(super) sidebar_brush: HBRUSH,
     pub(super) surface_brush: HBRUSH,
+    pub(super) primary_brush: HBRUSH,
+    pub(super) accent_brush: HBRUSH,
 }
 
 impl ThemeResources {
@@ -87,6 +108,8 @@ impl ThemeResources {
             background_brush: unsafe { CreateSolidBrush(COLOR_BACKGROUND) },
             sidebar_brush: unsafe { CreateSolidBrush(COLOR_SIDEBAR) },
             surface_brush: unsafe { CreateSolidBrush(COLOR_SURFACE) },
+            primary_brush: unsafe { CreateSolidBrush(COLOR_PRIMARY) },
+            accent_brush: unsafe { CreateSolidBrush(COLOR_ACCENT) },
         }
     }
 }
@@ -102,6 +125,8 @@ impl Drop for ThemeResources {
             self.background_brush.0,
             self.sidebar_brush.0,
             self.surface_brush.0,
+            self.primary_brush.0,
+            self.accent_brush.0,
         ] {
             if !handle.is_null() {
                 let _ = unsafe { DeleteObject(HGDIOBJ(handle)) };

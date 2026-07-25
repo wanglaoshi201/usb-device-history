@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Local, Utc};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -19,7 +19,7 @@ use crate::usb::model::{
     UsbTimelineEvent,
 };
 
-use super::tables::set_list_columns;
+use super::tables::{handle_list_custom_draw, set_list_columns};
 use super::theme::UiMetrics;
 use super::{
     UiLayout, WindowState, create_control, create_static, move_control, set_control_font,
@@ -314,6 +314,7 @@ impl UsbControls {
                 WPARAM(0),
                 LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
             );
+            let _ = SetWindowTheme(list, w!("Explorer"), PCWSTR::null());
             set_list_columns(list, &PROFILE_COLUMNS, metrics);
         }
 
@@ -589,10 +590,10 @@ unsafe fn update_status(state: &WindowState, report: &UsbScanReport) {
     );
 }
 
-/// USB Tab 和虚拟列表通知必须先于共享表格处理，返回值表示是否已经消费。
-pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> bool {
-    if lparam.0 == 0 {
-        return false;
+/// USB Tab 和虚拟列表通知必须先于共享表格处理；非当前页不接管隐藏控件通知。
+pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT> {
+    if lparam.0 == 0 || state.page != super::Page::Usb {
+        return None;
     }
     let header = unsafe { &*(lparam.0 as *const NMHDR) };
     if header.hwndFrom == state.usb.tabs {
@@ -612,19 +613,28 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> b
                 }
             }
         }
-        return true;
+        return Some(LRESULT(0));
     }
     if header.hwndFrom != state.usb.list {
-        return false;
+        return None;
     }
 
     match header.code {
-        LVN_GETDISPINFOW => unsafe { provide_cell_text(state, lparam) },
-        LVN_COLUMNCLICK => unsafe { handle_column_click(state, lparam) },
-        LVN_ITEMCHANGED => unsafe { handle_item_changed(state, lparam) },
-        _ => {}
+        NM_CUSTOMDRAW => Some(unsafe { handle_list_custom_draw(lparam) }),
+        LVN_GETDISPINFOW => {
+            unsafe { provide_cell_text(state, lparam) };
+            Some(LRESULT(0))
+        }
+        LVN_COLUMNCLICK => {
+            unsafe { handle_column_click(state, lparam) };
+            Some(LRESULT(0))
+        }
+        LVN_ITEMCHANGED => {
+            unsafe { handle_item_changed(state, lparam) };
+            Some(LRESULT(0))
+        }
+        _ => None,
     }
-    true
 }
 
 unsafe fn provide_cell_text(state: &WindowState, lparam: LPARAM) {

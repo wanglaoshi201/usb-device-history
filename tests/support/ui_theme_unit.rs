@@ -1,6 +1,10 @@
+use super::super::{
+    ID_NAV_BROWSER, ID_NAV_NETWORK, ID_NAV_OVERVIEW, ID_NAV_SOURCES, ID_NAV_USB, Page,
+};
 use super::{
     BASE_DPI, COLOR_ACCENT, COLOR_BACKGROUND, COLOR_PRIMARY, COLOR_ROW_ALT, COLOR_SIDEBAR,
-    COLOR_SURFACE, COLOR_TEXT, ThemeResources, UiMetrics, font_height, row_background,
+    COLOR_SURFACE, COLOR_TEXT, ThemeResources, UiMetrics, font_height, list_row_color,
+    nav_is_selected, row_background,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -53,6 +57,37 @@ fn row_background_alternates_deterministically() {
     assert_eq!(row_background(2), COLOR_SURFACE);
     assert_eq!(row_background(3), COLOR_ROW_ALT);
     assert_eq!(row_background(1), row_background(1));
+}
+
+#[test]
+fn navigation_selection_matches_each_page_and_only_its_button() {
+    for (page, selected_id) in [
+        (Page::Overview, ID_NAV_OVERVIEW),
+        (Page::Usb, ID_NAV_USB),
+        (Page::Network, ID_NAV_NETWORK),
+        (Page::Browser, ID_NAV_BROWSER),
+        (Page::Sources, ID_NAV_SOURCES),
+    ] {
+        for id in [
+            ID_NAV_OVERVIEW,
+            ID_NAV_USB,
+            ID_NAV_NETWORK,
+            ID_NAV_BROWSER,
+            ID_NAV_SOURCES,
+        ] {
+            assert_eq!(nav_is_selected(page, id), id == selected_id);
+        }
+        assert!(!nav_is_selected(page, -1));
+    }
+}
+
+#[test]
+fn unselected_list_rows_alternate_but_selected_rows_keep_system_colors() {
+    assert_eq!(list_row_color(0, false), Some(COLOR_SURFACE));
+    assert_eq!(list_row_color(1, false), Some(COLOR_ROW_ALT));
+    assert_eq!(list_row_color(2, false), Some(COLOR_SURFACE));
+    assert_eq!(list_row_color(0, true), None);
+    assert_eq!(list_row_color(1, true), None);
 }
 
 #[test]

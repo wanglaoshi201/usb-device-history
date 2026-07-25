@@ -6,7 +6,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush, HFONT};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_WINDOW, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    DrawFocusRect, DrawTextW, FillRect, GetSysColor, GetSysColorBrush, HBRUSH, HDC, HFONT, HGDIOBJ,
+    InvalidateRect, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -29,7 +33,7 @@ use tables::{
     BROWSER_COLUMNS, handle_notify, render_browser_report, render_network_report,
     render_source_details, set_list_columns,
 };
-use theme::{ThemeResources, UiMetrics};
+use theme::{COLOR_SURFACE, COLOR_TEXT, ThemeResources, UiMetrics, nav_is_selected};
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
 
@@ -71,6 +75,7 @@ impl UiRect {
 /// 这样 Win7 系统 DPI 模式下不会发生某些控件缩放、另一些仍使用裸坐标的问题。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UiLayout {
+    sidebar: UiRect,
     nav_buttons: [UiRect; 6],
     title: UiRect,
     admin_rescan: UiRect,
@@ -175,6 +180,7 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
     let nav_buttons = std::array::from_fn(|index| {
         rect(margin, scale(72 + index as i32 * 48), scale(168), scale(36))
     });
+    let sidebar = rect(0, 0, scale(200), height);
 
     let common_top = scale(72);
     let filter_height = scale(32);
@@ -283,6 +289,7 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
     };
 
     UiLayout {
+        sidebar,
         nav_buttons,
         title,
         admin_rescan,
@@ -463,10 +470,37 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_DRAWITEM => {
+            if let Some(state) = unsafe { window_state(window) }
+                && unsafe { draw_navigation_button(state, lparam) }
+            {
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_ERASEBKGND => {
+            if let Some(state) = unsafe { window_state(window) }
+                && unsafe { erase_window_background(window, state, wparam) }
+            {
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_CTLCOLORSTATIC => {
+            if let Some(state) = unsafe { window_state(window) }
+                && let Some(brush) = unsafe { static_control_background(state, wparam, lparam) }
+            {
+                return LRESULT(brush.0 as isize);
+            }
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
         WM_NOTIFY => {
             if let Some(state) = unsafe { window_state(window) } {
-                if !unsafe { usb::handle_notify(state, lparam) } {
-                    unsafe { handle_notify(state, lparam) };
+                if let Some(result) = unsafe { usb::handle_notify(state, lparam) } {
+                    return result;
+                }
+                if let Some(result) = unsafe { handle_notify(state, lparam) } {
+                    return result;
                 }
             }
             LRESULT(0)
@@ -528,17 +562,180 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// 绘制左侧导航按钮，并保留系统提供的焦点矩形和键盘点击语义。
+///
+/// owner-draw 只改变视觉：选中页面还有一条独立的亮蓝指示条，不能仅靠颜色辨识；
+/// `SaveDC`/`RestoreDC` 确保字体、文字色和透明背景不会泄漏到后续 GDI 绘制。
+unsafe fn draw_navigation_button(state: &WindowState, lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+    let Ok(command_id) = i32::try_from(item.CtlID) else {
+        return false;
+    };
+    if item.CtlType != ODT_BUTTON
+        || !matches!(
+            command_id,
+            ID_NAV_OVERVIEW | ID_NAV_USB | ID_NAV_NETWORK | ID_NAV_BROWSER | ID_NAV_SOURCES
+        )
+        || item.hDC.0.is_null()
+    {
+        return false;
+    }
+
+    let saved_dc = unsafe { SaveDC(item.hDC) };
+    if saved_dc == 0 {
+        return false;
+    }
+    let disabled = item.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
+    let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
+    let selected = nav_is_selected(state.page, command_id);
+    let background = if disabled {
+        unsafe { GetSysColorBrush(COLOR_BTNFACE) }
+    } else if selected {
+        state.theme.primary_brush
+    } else if pressed {
+        state.theme.accent_brush
+    } else {
+        state.theme.sidebar_brush
+    };
+    let background = if background.0.is_null() {
+        unsafe { GetSysColorBrush(COLOR_BTNFACE) }
+    } else {
+        background
+    };
+    let _ = unsafe { FillRect(item.hDC, &item.rcItem, background) };
+
+    if selected && !disabled {
+        let indicator = RECT {
+            left: item.rcItem.left,
+            top: item.rcItem.top,
+            right: item.rcItem.left + state.theme.metrics.scale(4),
+            bottom: item.rcItem.bottom,
+        };
+        let accent = if state.theme.accent_brush.0.is_null() {
+            unsafe { GetSysColorBrush(COLOR_BTNFACE) }
+        } else {
+            state.theme.accent_brush
+        };
+        let _ = unsafe { FillRect(item.hDC, &indicator, accent) };
+    }
+
+    if !state.theme.nav_font.0.is_null() {
+        unsafe { SelectObject(item.hDC, HGDIOBJ(state.theme.nav_font.0)) };
+    }
+    unsafe {
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(
+            item.hDC,
+            if disabled {
+                windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_GRAYTEXT))
+            } else if selected || pressed {
+                COLOR_SURFACE
+            } else {
+                COLOR_TEXT
+            },
+        );
+    }
+    let mut text = [0u16; 128];
+    let copied = unsafe { GetWindowTextW(item.hwndItem, &mut text) }.max(0) as usize;
+    if copied > 0 {
+        let copied = copied.min(text.len());
+        let mut text_rect = item.rcItem;
+        unsafe {
+            DrawTextW(
+                item.hDC,
+                &mut text[..copied],
+                &mut text_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
+    if item.itemState.0 & ODS_FOCUS.0 != 0 || pressed {
+        let focus = RECT {
+            left: item.rcItem.left + state.theme.metrics.scale(3),
+            top: item.rcItem.top + state.theme.metrics.scale(3),
+            right: item.rcItem.right - state.theme.metrics.scale(3),
+            bottom: item.rcItem.bottom - state.theme.metrics.scale(3),
+        };
+        if focus.right > focus.left && focus.bottom > focus.top {
+            let _ = unsafe { DrawFocusRect(item.hDC, &focus) };
+        }
+    }
+    let _ = unsafe { RestoreDC(item.hDC, saved_dc) };
+    true
+}
+
+/// 擦除时先铺满内容背景，再覆盖左侧导航区域，避免窗口缩放时出现白色闪烁。
+unsafe fn erase_window_background(window: HWND, state: &WindowState, wparam: WPARAM) -> bool {
+    let dc = HDC(wparam.0 as *mut c_void);
+    if dc.0.is_null() {
+        return false;
+    }
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(window, &mut client) }.is_err() {
+        return false;
+    }
+    let background = valid_brush(state.theme.background_brush, COLOR_WINDOW);
+    let sidebar = valid_brush(state.theme.sidebar_brush, COLOR_WINDOW);
+    let layout = calculate_layout(
+        state.theme.metrics,
+        client.right - client.left,
+        client.bottom - client.top,
+    );
+    let sidebar_rect = RECT {
+        left: layout.sidebar.left,
+        top: layout.sidebar.top,
+        right: layout.sidebar.right,
+        bottom: layout.sidebar.bottom,
+    };
+    unsafe { FillRect(dc, &client, background) != 0 && FillRect(dc, &sidebar_rect, sidebar) != 0 }
+}
+
+/// STATIC 控件使用透明文字背景；Edit、ListView 和 ComboBox 不经过这里，保持系统配色。
+unsafe fn static_control_background(
+    state: &WindowState,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<HBRUSH> {
+    let dc = HDC(wparam.0 as *mut c_void);
+    let control = HWND(lparam.0 as *mut c_void);
+    let known_static = control == state.title
+        || control == state.status
+        || control == state.placeholder
+        || state.filter_labels.contains(&control)
+        || control == state.usb.action_label
+        || control == state.usb.confidence_label;
+    if dc.0.is_null() || !known_static {
+        return None;
+    }
+    unsafe {
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLOR_TEXT);
+    }
+    Some(valid_brush(state.theme.background_brush, COLOR_WINDOW))
+}
+
+fn valid_brush(brush: HBRUSH, fallback: windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX) -> HBRUSH {
+    if brush.0.is_null() {
+        unsafe { GetSysColorBrush(fallback) }
+    } else {
+        brush
+    }
+}
+
 /// 创建全部固定控件；后续页面复用同一内容区，减少窗口和状态数量。
 unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     // `IsUserAnAdmin` 在 Windows 7 可用；每个进程只检查一次，刷新时复用该范围。
     let include_all_users = unsafe { IsUserAnAdmin().as_bool() };
     let theme = ThemeResources::create(parent);
     let nav_buttons = [
-        unsafe { create_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
-        unsafe { create_button(parent, ID_NAV_USB, w!("USB 设备"))? },
-        unsafe { create_button(parent, ID_NAV_NETWORK, w!("网络记录"))? },
-        unsafe { create_button(parent, ID_NAV_BROWSER, w!("浏览器记录"))? },
-        unsafe { create_button(parent, ID_NAV_SOURCES, w!("数据源说明"))? },
+        unsafe { create_nav_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
+        unsafe { create_nav_button(parent, ID_NAV_USB, w!("USB 设备"))? },
+        unsafe { create_nav_button(parent, ID_NAV_NETWORK, w!("网络记录"))? },
+        unsafe { create_nav_button(parent, ID_NAV_BROWSER, w!("浏览器记录"))? },
+        unsafe { create_nav_button(parent, ID_NAV_SOURCES, w!("数据源说明"))? },
     ];
     let title = unsafe { create_static(parent, w!("USB 设备历史"))? };
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
@@ -575,6 +772,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
             WPARAM(0),
             LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
         );
+        let _ = SetWindowTheme(list, w!("Explorer"), PCWSTR::null());
     }
     let browser_list = unsafe {
         create_control(
@@ -595,6 +793,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
             WPARAM(0),
             LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
         );
+        let _ = SetWindowTheme(browser_list, w!("Explorer"), PCWSTR::null());
         set_list_columns(browser_list, &BROWSER_COLUMNS, theme.metrics);
     }
     let usb = unsafe { usb::UsbControls::create(parent, theme.metrics)? };
@@ -711,6 +910,20 @@ unsafe fn create_button(parent: HWND, id: i32, text: PCWSTR) -> Result<HWND> {
             w!("BUTTON"),
             text,
             WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            parent,
+            id,
+        )
+    }
+}
+
+/// 只有左侧导航使用 owner-draw；扫描和筛选按钮继续采用系统主题与键盘行为。
+unsafe fn create_nav_button(parent: HWND, id: i32, text: PCWSTR) -> Result<HWND> {
+    unsafe {
+        create_control(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            text,
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_OWNERDRAW as u32),
             parent,
             id,
         )
@@ -872,6 +1085,10 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
 
 unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     state.page = page;
+    // owner-draw 按钮没有系统自动选中态，切页后显式重绘即可保持鼠标和键盘行为不变。
+    for button in state.nav_buttons {
+        let _ = unsafe { InvalidateRect(button, None, true) };
+    }
     let show_standard_list = page == Page::Network;
     let show_browser_list = page == Page::Browser;
     let show_details =

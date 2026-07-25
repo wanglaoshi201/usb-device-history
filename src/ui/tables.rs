@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows::core::PWSTR;
@@ -11,7 +11,7 @@ use crate::presentation::{
     source_status_text,
 };
 
-use super::theme::UiMetrics;
+use super::theme::{UiMetrics, list_row_color};
 use super::{Page, WindowState, set_text, wide};
 
 pub(super) const NETWORK_COLUMNS: [(&str, i32); 7] = [
@@ -62,33 +62,36 @@ pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32)], metri
 ///
 /// USB 专用虚拟列表由 `ui::usb` 在进入本函数前处理，避免共享列表与深度视图
 /// 同时响应同一条通知。
-pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) {
+pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT> {
     if lparam.0 == 0 {
-        return;
+        return None;
     }
     let header = unsafe { &*(lparam.0 as *const NMHDR) };
     let network_list = state.page == Page::Network && header.hwndFrom == state.list;
     let browser_list = state.page == Page::Browser && header.hwndFrom == state.browser_list;
+    if header.code == NM_CUSTOMDRAW && (network_list || browser_list) {
+        return Some(unsafe { handle_list_custom_draw(lparam) });
+    }
     if header.code == LVN_COLUMNCLICK && (network_list || browser_list) {
         let notification = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
         if notification.iSubItem >= 0 {
             unsafe { sort_current_page(state, notification.iSubItem as usize) };
         }
-        return;
+        return Some(LRESULT(0));
     }
     if header.code == LVN_ITEMCHANGED && (network_list || browser_list) {
         let notification = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
         if notification.iItem >= 0 && notification.uNewState & LVIS_SELECTED.0 != 0 {
             unsafe { show_selected_details(state, notification.iItem as usize) };
         }
-        return;
+        return Some(LRESULT(0));
     }
-    if header.hwndFrom != state.browser_list || header.code != LVN_GETDISPINFOW {
-        return;
+    if !browser_list || header.code != LVN_GETDISPINFOW {
+        return None;
     }
     let display = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
     if display.item.iItem < 0 || display.item.iSubItem < 0 {
-        return;
+        return Some(LRESULT(0));
     }
     let indices = state.browser_indices.borrow();
     let Some(visit) = indices.get(display.item.iItem as usize).and_then(|index| {
@@ -97,13 +100,32 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) {
             .as_ref()
             .and_then(|report| report.browser.visits.get(*index))
     }) else {
-        return;
+        return Some(LRESULT(0));
     };
     let values = browser_row_values(visit);
     let Some(value) = values.get(display.item.iSubItem as usize) else {
-        return;
+        return Some(LRESULT(0));
     };
     unsafe { copy_to_list_buffer(&display.item, value) };
+    Some(LRESULT(0))
+}
+
+/// 只为未选中、未悬停、未聚焦的行设置交替底色，系统选择视觉始终优先。
+pub(super) unsafe fn handle_list_custom_draw(lparam: LPARAM) -> LRESULT {
+    let draw = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
+    match draw.nmcd.dwDrawStage {
+        CDDS_PREPAINT => LRESULT(CDRF_NOTIFYITEMDRAW as isize),
+        CDDS_ITEMPREPAINT => {
+            let system_state = draw.nmcd.uItemState.contains(CDIS_SELECTED)
+                || draw.nmcd.uItemState.contains(CDIS_HOT)
+                || draw.nmcd.uItemState.contains(CDIS_FOCUS);
+            if let Some(color) = list_row_color(draw.nmcd.dwItemSpec, system_state) {
+                draw.clrTextBk = color;
+            }
+            LRESULT(CDRF_DODEFAULT as isize)
+        }
+        _ => LRESULT(CDRF_DODEFAULT as isize),
+    }
 }
 
 /// 选择记录后显示未截断的关键字段、原始来源和对应判读提示。
