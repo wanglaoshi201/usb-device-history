@@ -12,6 +12,7 @@ use super::model::{
 
 const INVENTORY_SOURCE: &str = "USB 设备注册表库存";
 const UNANCHORED_REASON: &str = "只有接口或间接身份，未匹配到可建立档案的 USB 锚点";
+const UNKNOWN_DEVICE_NAME: &str = "未知 USB 设备";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DeviceKey {
@@ -748,15 +749,17 @@ fn build_profile(
     indices.sort_unstable();
     indices.dedup();
 
-    let display_name = first_raw_field(&indices, evidence, "设备名称")
-        .unwrap_or_else(|| "未知 USB 设备".to_string());
+    let display_name = best_display_name(&indices, evidence);
     let category = first_raw_field(&indices, evidence, "设备类别");
     let vendor_name = first_raw_field(&indices, evidence, "厂商");
     let (vid, pid, serial) = match &group.exact_key {
         Some(DeviceKey::Exact(vid, pid, serial)) => {
             (Some(vid.clone()), Some(pid.clone()), Some(serial.clone()))
         }
-        _ => (None, None, None),
+        _ => {
+            let (vid, pid) = unique_vid_pid(&indices, evidence);
+            (vid, pid, unique_serial(&indices, evidence))
+        }
     };
 
     let device_instances = sorted_identifiers(&indices, evidence, |record| {
@@ -823,6 +826,63 @@ fn build_profile(
         evidence_ids,
         conflict: group.conflict.clone(),
     }
+}
+
+/// 优先选择档案证据中的真实设备名称，仅在没有真实名称时保留占位名。
+fn best_display_name(indices: &[usize], evidence: &[UsbEvidenceRecord]) -> String {
+    let mut placeholder = None;
+    for index in indices {
+        for (key, value) in &evidence[*index].raw_fields {
+            if key != "设备名称" {
+                continue;
+            }
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if value.eq_ignore_ascii_case(UNKNOWN_DEVICE_NAME) {
+                placeholder.get_or_insert_with(|| value.to_string());
+            } else {
+                return value.to_string();
+            }
+        }
+    }
+    placeholder.unwrap_or_else(|| UNKNOWN_DEVICE_NAME.to_string())
+}
+
+/// 仅当档案证据共同给出唯一一组完整 VID/PID 时才投影，避免跨记录拼接单边值。
+fn unique_vid_pid(
+    indices: &[usize],
+    evidence: &[UsbEvidenceRecord],
+) -> (Option<String>, Option<String>) {
+    let pairs: BTreeSet<_> = indices
+        .iter()
+        .filter_map(|index| {
+            let record = &evidence[*index];
+            Some((
+                record.vid.as_deref().and_then(normalized)?,
+                record.pid.as_deref().and_then(normalized)?,
+            ))
+        })
+        .collect();
+    match pairs.len() {
+        1 => {
+            let (vid, pid) = pairs.into_iter().next().expect("已确认只有一组 VID/PID");
+            (Some(vid), Some(pid))
+        }
+        _ => (None, None),
+    }
+}
+
+/// 仅投影档案证据中唯一的有效序列号，占位值仍由 `valid_serial` 统一拒绝。
+fn unique_serial(indices: &[usize], evidence: &[UsbEvidenceRecord]) -> Option<String> {
+    let serials: BTreeSet<_> = indices
+        .iter()
+        .filter_map(|index| evidence[*index].serial.as_deref().and_then(valid_serial))
+        .collect();
+    (serials.len() == 1)
+        .then(|| serials.into_iter().next())
+        .flatten()
 }
 
 fn first_raw_field(

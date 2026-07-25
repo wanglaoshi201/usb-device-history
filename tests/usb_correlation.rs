@@ -960,6 +960,82 @@ fn profile_projects_vid_pid_and_serial_from_one_valid_exact_identity() {
 }
 
 #[test]
+fn profile_prefers_a_real_name_over_the_unknown_placeholder() {
+    let mut placeholder = inventory_instance("a-placeholder", "INSTANCE-A", "未知 USB 设备");
+    placeholder.vid = Some("04a9".to_string());
+    placeholder.pid = Some("1176".to_string());
+    let mut named = inventory_instance("b-named", "INSTANCE-A", "Canon TR160 series");
+    named.vid = Some("04A9".to_string());
+    named.pid = Some("1176".to_string());
+
+    let report = correlate_evidence(vec![named, placeholder]);
+    let profile = &report.profiles[0];
+
+    assert_eq!(profile.display_name, "Canon TR160 series");
+    assert_eq!(profile.vid.as_deref(), Some("04A9"));
+    assert_eq!(profile.pid.as_deref(), Some("1176"));
+}
+
+#[test]
+fn profile_does_not_project_conflicting_vid_pid_values() {
+    let mut first = inventory_instance("first", "INSTANCE-A", "测试 USB 设备");
+    first.vid = Some("1111".to_string());
+    first.pid = Some("2222".to_string());
+    let mut second = inventory_instance("second", "INSTANCE-A", "测试 USB 设备");
+    second.vid = Some("3333".to_string());
+    second.pid = Some("4444".to_string());
+
+    let report = correlate_evidence(vec![second, first]);
+    let profile = &report.profiles[0];
+
+    assert_eq!(profile.vid, None);
+    assert_eq!(profile.pid, None);
+}
+
+#[test]
+fn profile_projects_only_one_unique_non_exact_serial() {
+    let mut first = inventory_instance("first", "INSTANCE-A", "测试 USB 设备");
+    first.serial = Some(" serial-a ".to_string());
+    let mut second = inventory_instance("second", "INSTANCE-A", "测试 USB 设备");
+    second.serial = Some("SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![second, first]);
+
+    assert_eq!(report.profiles[0].serial.as_deref(), Some("SERIAL-A"));
+}
+
+#[test]
+fn profile_does_not_project_conflicting_non_exact_serials() {
+    let mut first = inventory_instance("first", "INSTANCE-A", "测试 USB 设备");
+    first.serial = Some("SERIAL-A".to_string());
+    let mut second = inventory_instance("second", "INSTANCE-A", "测试 USB 设备");
+    second.serial = Some("SERIAL-B".to_string());
+
+    let report = correlate_evidence(vec![second, first]);
+
+    assert_eq!(report.profiles[0].serial, None);
+}
+
+#[test]
+fn noise_reduction_preserves_every_input_evidence_record() {
+    let anchor = inventory_instance("anchor", "INSTANCE-A", "测试 USB 设备");
+    let mut matched = evidence(EvidenceAction::Seen, None, "matched");
+    matched.device_instance = Some("INSTANCE-A".to_string());
+    let mut unmatched = evidence(EvidenceAction::Seen, None, "unmatched");
+    unmatched.device_instance = Some("INSTANCE-B".to_string());
+
+    let report = correlate_evidence(vec![unmatched, matched, anchor]);
+
+    assert_eq!(report.evidence.len(), 3);
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert_eq!(
+        report.unmatched_evidence_ids,
+        vec![evidence_id(&report, "unmatched")]
+    );
+}
+
+#[test]
 fn simultaneous_latest_connect_and_disconnect_leave_state_unknown() {
     let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut connected = evidence(EvidenceAction::Connected, Some(2), "connected");
