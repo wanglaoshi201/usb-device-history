@@ -113,16 +113,20 @@ fn query_channel(channel: &str, query: &str, context: &str) -> io::Result<Channe
             Ok(()) => {
                 let mut parse_error = None;
                 for raw_handle in handles.into_iter().take(returned as usize) {
-                    processed += 1;
                     let event = EVT_HANDLE(raw_handle);
-                    match parse_event(&event) {
-                        Ok(Some((device_id, time))) => {
-                            timestamps.entry(device_id).or_insert(time);
+                    if processed < MAX_EVENTS_PER_CHANNEL {
+                        processed += 1;
+                        match parse_event(&event) {
+                            Ok(Some((device_id, time))) => {
+                                timestamps.entry(device_id).or_insert(time);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                parse_error.get_or_insert(error);
+                            }
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            parse_error.get_or_insert(error);
-                        }
+                    } else {
+                        truncated = true;
                     }
                     unsafe {
                         let _ = EvtClose(event);
