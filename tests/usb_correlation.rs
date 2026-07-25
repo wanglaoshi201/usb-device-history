@@ -1,7 +1,8 @@
 use chrono::{TimeZone, Utc};
 use usb_device_history::usb::correlate::correlate_evidence;
 use usb_device_history::usb::model::{
-    AssociationConfidence, ConnectionState, EvidenceAction, UsbEvidenceRecord,
+    AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbEvidenceRecord,
+    UsbTimelineEvent,
 };
 
 fn at(hour: u32) -> chrono::DateTime<Utc> {
@@ -32,6 +33,163 @@ fn exact(
     record.pid = Some(pid.to_string());
     record.serial = Some(serial.to_string());
     record
+}
+
+/// 构造可建立物理设备档案的 USB 注册表库存实例证据。
+fn inventory_instance(record_id: &str, instance: &str, name: &str) -> UsbEvidenceRecord {
+    let mut record = UsbEvidenceRecord::new(
+        EvidenceAction::Seen,
+        None,
+        "USB 设备注册表库存",
+        r"HKLM\SYSTEM\CurrentControlSet\Enum\USB",
+    );
+    record.source_record_id = Some(record_id.to_string());
+    record.device_instance = Some(instance.to_string());
+    record
+        .raw_fields
+        .push(("设备名称".to_string(), name.to_string()));
+    record
+}
+
+/// 构造可建立物理设备档案的 USBSTOR 注册表库存证据。
+fn inventory_storage(record_id: &str, storage_id: &str, name: &str) -> UsbEvidenceRecord {
+    let mut record = UsbEvidenceRecord::new(
+        EvidenceAction::Seen,
+        None,
+        "USB 设备注册表库存",
+        r"HKLM\SYSTEM\CurrentControlSet\Enum\USBSTOR",
+    );
+    record.source_record_id = Some(record_id.to_string());
+    record.storage_id = Some(storage_id.to_string());
+    record
+        .raw_fields
+        .push(("设备名称".to_string(), name.to_string()));
+    record
+}
+
+/// 按稳定的来源记录号查找重新编号后的证据编号，避免测试依赖排序位置。
+fn evidence_id(report: &UsbDeepReport, record_id: &str) -> u64 {
+    report
+        .evidence
+        .iter()
+        .find(|record| record.source_record_id.as_deref() == Some(record_id))
+        .expect("测试证据应保留来源记录号")
+        .id
+}
+
+/// 按来源记录号查找对应时间线事件，避免测试依赖证据编号。
+fn timeline_event<'a>(report: &'a UsbDeepReport, record_id: &str) -> &'a UsbTimelineEvent {
+    let evidence_id = evidence_id(report, record_id);
+    report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == evidence_id)
+        .expect("测试证据应生成时间线事件")
+}
+
+#[test]
+fn interface_only_seen_evidence_stays_unmatched_without_an_anchor() {
+    let mut interface = evidence(EvidenceAction::Seen, None, "interface");
+    interface.source_name = "USB DeviceClasses".to_string();
+    interface.source_locator = r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceClasses".to_string();
+    interface.device_instance = Some(
+        r"\\?\USB#VID_1234&PID_5678#6&ABC&0&3#{A5DCBF10-6530-11D2-901F-00C04FB951ED}".to_string(),
+    );
+
+    let report = correlate_evidence(vec![interface]);
+
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.evidence.len(), 1);
+    assert_eq!(report.unmatched_evidence_ids, vec![1]);
+    assert!(
+        timeline_event(&report, "interface")
+            .association_reason
+            .contains("未匹配到可建立档案的 USB 锚点")
+    );
+}
+
+#[test]
+fn canonical_interface_joins_a_future_inventory_anchor() {
+    let anchor = inventory_instance(
+        "inventory",
+        r"USB\VID_1234&PID_5678\6&ABC&0&3",
+        "测试 USB 设备",
+    );
+    let mut interface = evidence(EvidenceAction::Seen, None, "interface");
+    interface.source_name = "USB DeviceClasses".to_string();
+    interface.source_locator = r"HKLM\SYSTEM\CurrentControlSet\Control\DeviceClasses".to_string();
+    interface.device_instance = Some(
+        r"\\?\USB#VID_1234&PID_5678#6&ABC&0&3#{A5DCBF10-6530-11D2-901F-00C04FB951ED}".to_string(),
+    );
+
+    for records in [
+        vec![anchor.clone(), interface.clone()],
+        vec![interface, anchor],
+    ] {
+        let report = correlate_evidence(records);
+
+        assert_eq!(report.profiles.len(), 1);
+        assert_eq!(report.profiles[0].display_name, "测试 USB 设备");
+        assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+        assert!(report.unmatched_evidence_ids.is_empty());
+    }
+}
+
+#[test]
+fn direct_usbstor_inventory_anchors_matching_wpd_evidence() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
+    wpd.source_name = "WPD".to_string();
+    wpd.storage_id =
+        Some(r"SWD\WPDBUSENUM\_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![wpd, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].display_name, "测试 U 盘");
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn indirect_wpd_storage_identity_does_not_anchor_by_itself() {
+    let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
+    wpd.source_name = "WPD".to_string();
+    wpd.storage_id =
+        Some(r"SWD\WPDBUSENUM\_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![wpd]);
+
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.unmatched_evidence_ids, vec![1]);
+}
+
+#[test]
+fn canonicalization_keeps_different_interface_segments_separate() {
+    let anchor = inventory_instance(
+        "inventory",
+        r"USB\VID_1234&PID_5678&MI_00\6&ABC&0&0000",
+        "测试 USB 设备",
+    );
+    let mut interface = evidence(EvidenceAction::Seen, None, "interface");
+    interface.source_name = "USB DeviceClasses".to_string();
+    interface.device_instance = Some(
+        r"\\?\USB#VID_1234&PID_5678&MI_01#6&ABC&0&0001#{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+            .to_string(),
+    );
+
+    let report = correlate_evidence(vec![interface, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 1);
+    assert_eq!(
+        report.unmatched_evidence_ids,
+        vec![evidence_id(&report, "interface")]
+    );
 }
 
 #[test]
@@ -209,17 +367,14 @@ fn exactly_deduplicates_identical_evidence_before_numbering() {
 
 #[test]
 fn does_not_pair_disconnect_before_connect() {
+    let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut disconnected = evidence(EvidenceAction::Disconnected, Some(1), "disconnected");
     disconnected.device_instance = Some("INSTANCE-A".to_string());
     let mut connected = evidence(EvidenceAction::Connected, Some(2), "connected");
     connected.device_instance = Some("INSTANCE-A".to_string());
 
-    let report = correlate_evidence(vec![connected, disconnected]);
-    let disconnected = report
-        .timeline
-        .iter()
-        .find(|event| event.evidence_id == 1)
-        .unwrap();
+    let report = correlate_evidence(vec![connected, disconnected, inventory]);
+    let disconnected = timeline_event(&report, "disconnected");
 
     assert_eq!(disconnected.paired_evidence_id, None);
     assert_eq!(disconnected.duration_seconds, None);
@@ -227,19 +382,19 @@ fn does_not_pair_disconnect_before_connect() {
 
 #[test]
 fn pairs_later_disconnect_with_connected_for_same_profile() {
+    let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut connected = evidence(EvidenceAction::Connected, Some(1), "connected");
     connected.device_instance = Some("INSTANCE-A".to_string());
     let mut disconnected = evidence(EvidenceAction::Disconnected, Some(2), "disconnected");
     disconnected.device_instance = Some("INSTANCE-A".to_string());
 
-    let report = correlate_evidence(vec![disconnected, connected]);
-    let disconnected = report
-        .timeline
-        .iter()
-        .find(|event| event.evidence_id == 2)
-        .unwrap();
+    let report = correlate_evidence(vec![disconnected, connected, inventory]);
+    let disconnected = timeline_event(&report, "disconnected");
 
-    assert_eq!(disconnected.paired_evidence_id, Some(1));
+    assert_eq!(
+        disconnected.paired_evidence_id,
+        Some(evidence_id(&report, "connected"))
+    );
     assert_eq!(disconnected.duration_seconds, Some(3600));
 }
 
@@ -274,6 +429,7 @@ fn high_confidence_exact_identity_does_not_create_a_confirmed_session() {
 
 #[test]
 fn indirect_events_do_not_replace_or_close_a_confirmed_connection() {
+    let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut confirmed_connected = evidence(EvidenceAction::Connected, Some(1), "confirmed-connect");
     confirmed_connected.device_instance = Some("INSTANCE-A".to_string());
     confirmed_connected.drive_letter = Some("E:".to_string());
@@ -294,37 +450,30 @@ fn indirect_events_do_not_replace_or_close_a_confirmed_connection() {
         indirect_disconnected,
         indirect_connected,
         confirmed_connected,
+        inventory,
     ]);
-    let indirect_disconnected = report
-        .timeline
-        .iter()
-        .find(|event| event.evidence_id == 3)
-        .unwrap();
-    let confirmed_disconnected = report
-        .timeline
-        .iter()
-        .find(|event| event.evidence_id == 4)
-        .unwrap();
+    let indirect_disconnected = timeline_event(&report, "indirect-disconnect");
+    let confirmed_disconnected = timeline_event(&report, "confirmed-disconnect");
 
     assert_eq!(indirect_disconnected.paired_evidence_id, None);
     assert_eq!(indirect_disconnected.duration_seconds, None);
-    assert_eq!(confirmed_disconnected.paired_evidence_id, Some(1));
+    assert_eq!(
+        confirmed_disconnected.paired_evidence_id,
+        Some(evidence_id(&report, "confirmed-connect"))
+    );
     assert_eq!(confirmed_disconnected.duration_seconds, Some(3 * 3600));
 }
 
 #[test]
 fn does_not_pair_connected_and_disconnected_at_same_time() {
+    let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut connected = evidence(EvidenceAction::Connected, Some(1), "connected");
     connected.device_instance = Some("INSTANCE-A".to_string());
     let mut disconnected = evidence(EvidenceAction::Disconnected, Some(1), "disconnected");
     disconnected.device_instance = Some("INSTANCE-A".to_string());
 
-    let report = correlate_evidence(vec![disconnected, connected]);
-    let disconnected = report
-        .timeline
-        .iter()
-        .find(|event| event.evidence_id == 2)
-        .unwrap();
+    let report = correlate_evidence(vec![disconnected, connected, inventory]);
+    let disconnected = timeline_event(&report, "disconnected");
 
     assert_eq!(disconnected.paired_evidence_id, None);
     assert_eq!(disconnected.duration_seconds, None);
@@ -462,17 +611,19 @@ fn empty_short_and_ffffffffffff_serials_are_not_strong_identifiers() {
 
 #[test]
 fn does_not_invent_pairing_when_timestamps_are_missing() {
+    let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut connected = evidence(EvidenceAction::Connected, None, "connected");
     connected.device_instance = Some("INSTANCE-A".to_string());
     let mut disconnected = evidence(EvidenceAction::Disconnected, None, "disconnected");
     disconnected.device_instance = Some("INSTANCE-A".to_string());
 
-    let report = correlate_evidence(vec![connected, disconnected]);
+    let report = correlate_evidence(vec![connected, disconnected, inventory]);
+    let connected = timeline_event(&report, "connected");
+    let disconnected = timeline_event(&report, "disconnected");
 
     assert!(
-        report
-            .timeline
-            .iter()
+        [connected, disconnected]
+            .into_iter()
             .all(|event| event.paired_evidence_id.is_none() && event.duration_seconds.is_none())
     );
 }
@@ -631,12 +782,21 @@ fn profile_projects_vid_pid_and_serial_from_one_valid_exact_identity() {
 
 #[test]
 fn simultaneous_latest_connect_and_disconnect_leave_state_unknown() {
+    let inventory = inventory_instance("inventory", "INSTANCE-A", "测试 USB 设备");
     let mut connected = evidence(EvidenceAction::Connected, Some(2), "connected");
     connected.device_instance = Some("INSTANCE-A".to_string());
     let mut disconnected = evidence(EvidenceAction::Disconnected, Some(2), "disconnected");
     disconnected.device_instance = Some("INSTANCE-A".to_string());
 
-    let report = correlate_evidence(vec![disconnected, connected]);
+    let report = correlate_evidence(vec![disconnected, connected, inventory]);
+    let profile_id = timeline_event(&report, "connected")
+        .profile_id
+        .expect("连接证据应归入库存锚点档案");
+    let profile = report
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .expect("时间线档案编号应存在");
 
-    assert_eq!(report.profiles[0].state, ConnectionState::Unknown);
+    assert_eq!(profile.state, ConnectionState::Unknown);
 }
