@@ -48,6 +48,7 @@ pub fn source_status_text(status: &SourceStatus) -> String {
         SourceState::AccessDenied => "权限不足",
         SourceState::Corrupt => "内容损坏",
         SourceState::ClearedOrRotated => "可能已清理或轮转",
+        SourceState::Truncated => "达到读取上限",
         SourceState::Failed => "读取失败",
     };
     match status.detail.as_deref() {

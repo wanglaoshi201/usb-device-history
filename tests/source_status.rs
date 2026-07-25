@@ -2,6 +2,7 @@ use std::io;
 
 use chrono::Local;
 use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
+use usb_device_history::presentation::source_status_text;
 
 /// 缺少数据源不等于扫描失败；只有实际读取异常才标记为“部分数据”。
 #[test]
@@ -12,6 +13,14 @@ fn only_problem_states_mark_a_scan_partial() {
     assert!(SourceStatus::new("事件日志", SourceState::AccessDenied).is_partial());
     assert!(SourceStatus::new("浏览器数据库", SourceState::Corrupt).is_partial());
     assert!(SourceStatus::new("WMI", SourceState::Failed).is_partial());
+    assert!(SourceStatus::new("安装日志", SourceState::Truncated).is_partial());
+}
+
+#[test]
+fn describes_truncated_source_as_reaching_the_read_limit() {
+    let status = SourceStatus::new("安装日志", SourceState::Truncated);
+
+    assert!(source_status_text(&status).contains("达到读取上限"));
 }
 
 #[test]

@@ -11,6 +11,7 @@ pub enum SourceState {
     AccessDenied,
     Corrupt,
     ClearedOrRotated,
+    Truncated,
     Failed,
 }
 
@@ -37,7 +38,10 @@ impl SourceStatus {
     pub fn is_partial(&self) -> bool {
         matches!(
             self.state,
-            SourceState::AccessDenied | SourceState::Corrupt | SourceState::Failed
+            SourceState::AccessDenied
+                | SourceState::Corrupt
+                | SourceState::Truncated
+                | SourceState::Failed
         )
     }
 
