@@ -38,7 +38,8 @@ fn failed_collector_keeps_its_records_and_other_sources() {
     ]);
 
     assert_eq!(deep.evidence.len(), 2);
-    assert_eq!(deep.profiles.len(), 2);
+    assert!(deep.profiles.is_empty());
+    assert_eq!(deep.unmatched_evidence_ids, vec![1, 2]);
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].name, "USB 注册表");
     assert_eq!(sources[1].state, SourceState::Failed);
