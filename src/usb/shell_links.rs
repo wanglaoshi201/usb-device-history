@@ -121,37 +121,6 @@ pub fn drive_letter_from_target(path: &str) -> Option<String> {
     .then(|| format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
 }
 
-/// 按 Windows 路径语义验证用户资料路径，不依赖当前宿主的 `Path::is_absolute`。
-pub fn is_absolute_windows_profile_path(path: &Path) -> bool {
-    let normalized = path.to_string_lossy().replace('/', "\\");
-    if is_drive_absolute(&normalized) {
-        return true;
-    }
-    if let Some(extended) = normalized.strip_prefix(r"\\?\") {
-        if is_drive_absolute(extended) {
-            return true;
-        }
-        return extended
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
-            && has_unc_server_and_share(&extended[4..]);
-    }
-    normalized
-        .strip_prefix(r"\\")
-        .is_some_and(has_unc_server_and_share)
-}
-
-fn is_drive_absolute(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
-}
-
-fn has_unc_server_and_share(path: &str) -> bool {
-    let mut parts = path.split('\\');
-    parts.next().is_some_and(|server| !server.is_empty())
-        && parts.next().is_some_and(|share| !share.is_empty())
-}
-
 /// 使用统一用户选择规则生成每个用户唯一、非递归的 `Recent` 目录。
 pub fn recent_directories(
     include_all_users: bool,
@@ -299,7 +268,7 @@ fn collect_initialized(directories: Vec<(UserProfile, PathBuf)>) -> ShellLinkSca
 }
 
 fn scan_user(user: &UserProfile, directory: &Path) -> io::Result<ShellLinkUserScan> {
-    if !is_absolute_windows_profile_path(&user.profile_path) {
+    if !user.profile_path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(

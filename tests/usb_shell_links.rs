@@ -7,8 +7,8 @@ use usb_device_history::usb::correlate::correlate_evidence;
 use usb_device_history::usb::model::{AssociationConfidence, EvidenceAction};
 use usb_device_history::usb::shell_links::{
     ShellLinkUserScan, collect_recent_shell_evidence, drive_letter_from_target,
-    io_error_kind_from_hresult, is_absolute_windows_profile_path, read_recent_candidates,
-    recent_directories, select_newest_candidates, shell_target_to_evidence,
+    io_error_kind_from_hresult, read_recent_candidates, recent_directories,
+    select_newest_candidates, shell_target_to_evidence,
 };
 use usb_device_history::usb::user_artifacts::UserProfile;
 
@@ -301,16 +301,17 @@ fn classifies_storage_and_win32_hresult_errors_consistently() {
 }
 
 #[test]
-fn recognizes_windows_absolute_profiles_without_host_path_semantics() {
+fn windows_path_api_recognizes_supported_absolute_profile_forms() {
     for path in [
         r"C:\Users\Alice",
         "c:/Users/Alice",
         r"\\server\profiles\Alice",
         r"\\?\C:\Users\Alice",
         r"\\?\UNC\server\profiles\Alice",
+        r"\\?\Volume{01234567-89AB-CDEF-0123-456789ABCDEF}\Users\Alice",
     ] {
         assert!(
-            is_absolute_windows_profile_path(std::path::Path::new(path)),
+            std::path::Path::new(path).is_absolute(),
             "{path} 应为绝对 Windows 路径"
         );
     }
@@ -322,10 +323,31 @@ fn recognizes_windows_absolute_profiles_without_host_path_semantics() {
         r"\\server",
     ] {
         assert!(
-            !is_absolute_windows_profile_path(std::path::Path::new(path)),
+            !std::path::Path::new(path).is_absolute(),
             "{path} 不应为绝对 Windows 路径"
         );
     }
+}
+
+#[test]
+fn extended_volume_profile_is_not_rejected_by_the_profile_guard() {
+    let report = collect_recent_shell_evidence(
+        false,
+        user(
+            "VolumeUser",
+            "",
+            r"\\?\Volume{01234567-89AB-CDEF-0123-456789ABCDEF}\Users\Alice",
+        ),
+        Vec::new(),
+    );
+
+    assert!(report.evidence.is_empty());
+    assert!(
+        report.sources[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| !detail.contains("不是绝对 Windows 路径"))
+    );
 }
 
 #[test]
