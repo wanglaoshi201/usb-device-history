@@ -8,8 +8,8 @@ fn read_text(path: &str) -> String {
 fn cargo_metadata_declares_release_identity() {
     let cargo = read_text("Cargo.toml");
 
-    assert!(cargo.contains("version = \"1.0.0\""));
-    assert!(cargo.contains("authors = [\"王森\"]"));
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
+    assert_eq!(env!("CARGO_PKG_AUTHORS"), "王森");
     assert!(cargo.contains("build = \"build.rs\""));
 }
 
@@ -88,4 +88,136 @@ fn svg_is_text_free_and_uses_the_identity_palette() {
     assert!(svg.contains("#FFFFFF"));
     assert!(!svg.contains("<text"));
     assert!(Path::new("assets/app-icon.svg").is_file());
+}
+
+#[cfg(windows)]
+mod windows_binary {
+    use std::{ffi::c_void, ptr, slice};
+    use windows::{
+        Win32::{
+            Foundation::{FreeLibrary, HANDLE, HMODULE},
+            Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
+            System::LibraryLoader::{
+                FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW, LoadResource,
+                LockResource, SizeofResource,
+            },
+            UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_MANIFEST},
+        },
+        core::PCWSTR,
+    };
+
+    struct DataModule(HMODULE);
+
+    impl Drop for DataModule {
+        fn drop(&mut self) {
+            // FreeLibrary runs during unwinding too, so a failed assertion cannot leak the module.
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain([0]).collect()
+    }
+
+    fn int_resource(id: u16) -> PCWSTR {
+        PCWSTR(id as usize as *const u16)
+    }
+
+    fn query_value(block: &[u8], path: &str) -> (*const c_void, u32) {
+        let path = wide(path);
+        let mut value = ptr::null_mut();
+        let mut length = 0;
+        let found = unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast(),
+                PCWSTR(path.as_ptr()),
+                &mut value,
+                &mut length,
+            )
+        };
+        assert!(found.as_bool(), "PE 版本资源缺少查询路径");
+        assert!(!value.is_null(), "PE 版本资源返回了空指针");
+        (value.cast_const(), length)
+    }
+
+    fn version_string(block: &[u8], translation: &str, key: &str) -> String {
+        let path = format!(r"\StringFileInfo\{translation}\{key}");
+        let (value, length) = query_value(block, &path);
+        let units = unsafe { slice::from_raw_parts(value.cast::<u16>(), length as usize) };
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        String::from_utf16(&units[..end]).expect("PE 版本资源不是合法 UTF-16")
+    }
+
+    fn load_version_info(path: &str) -> Vec<u8> {
+        let path = wide(path);
+        let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None) };
+        assert!(size > 0, "主程序缺少版本资源");
+        let mut block = vec![0u8; size as usize];
+        unsafe {
+            GetFileVersionInfoW(PCWSTR(path.as_ptr()), 0, size, block.as_mut_ptr().cast())
+                .expect("无法读取主程序版本资源");
+        }
+        block
+    }
+
+    fn load_resource(module: HMODULE, resource_type: PCWSTR) -> Vec<u8> {
+        let resource = unsafe { FindResourceW(module, int_resource(1), resource_type) };
+        assert!(!resource.0.is_null(), "主程序缺少要求的 Windows 资源");
+        let size = unsafe { SizeofResource(module, resource) };
+        assert!(size > 0, "Windows 资源内容为空");
+        let data = unsafe { LoadResource(module, resource) }.expect("无法加载 Windows 资源");
+        let pointer = unsafe { LockResource(data) };
+        assert!(!pointer.is_null(), "无法锁定 Windows 资源");
+        unsafe { slice::from_raw_parts(pointer.cast::<u8>(), size as usize) }.to_vec()
+    }
+
+    #[test]
+    fn built_executable_contains_exact_version_resources() {
+        let executable = env!("CARGO_BIN_EXE_usb-device-history");
+        let block = load_version_info(executable);
+        let (translation, length) = query_value(&block, r"\VarFileInfo\Translation");
+        assert!(length >= 4, "PE 翻译表不完整");
+        let translation = unsafe { slice::from_raw_parts(translation.cast::<u16>(), 2) };
+        let translation = format!("{:04x}{:04x}", translation[0], translation[1]);
+
+        let expected = [
+            ("FileVersion", "1.0.0.0"),
+            ("ProductVersion", "1.0.0.0"),
+            ("ProductName", "本机历史记录查看器"),
+            ("FileDescription", "本机历史记录查看器"),
+            ("CompanyName", "王森"),
+            ("LegalCopyright", "Copyright © 2026 王森"),
+        ];
+        for (key, expected) in expected {
+            assert_eq!(version_string(&block, &translation, key), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn built_executable_contains_icon_and_win7_manifest_resources() {
+        let path = wide(env!("CARGO_BIN_EXE_usb-device-history"));
+        let module = DataModule(
+            unsafe {
+                LoadLibraryExW(
+                    PCWSTR(path.as_ptr()),
+                    HANDLE::default(),
+                    LOAD_LIBRARY_AS_DATAFILE,
+                )
+            }
+            .expect("无法按数据文件加载主程序"),
+        );
+
+        let icon = load_resource(module.0, RT_GROUP_ICON);
+        assert!(!icon.is_empty());
+
+        let manifest = load_resource(module.0, RT_MANIFEST);
+        let manifest = String::from_utf8(manifest).expect("主程序清单不是 UTF-8");
+        assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
+        assert!(manifest.contains("version=\"6.0.0.0\""));
+        assert!(manifest.contains("<dpiAware>true</dpiAware>"));
+        assert!(manifest.contains("35138b9a-5d96-4fbd-8e2d-a2440225f93a"));
+    }
 }
