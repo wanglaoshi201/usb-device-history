@@ -506,11 +506,12 @@ fn normalized(value: &str) -> Option<String> {
 
 /// 仅为关联键规范化 Windows 设备路径；原始证据字段保持不变。
 fn canonical_identity(value: &str) -> Option<String> {
-    let value = normalized(value)?;
+    let mut value = normalized(value)?;
 
     // 只有明确的设备接口路径才把井号视作分隔符并移除末尾接口类 GUID。
     if let Some(interface) = value
-        .strip_prefix(r"\\?\")
+        .strip_prefix("##?#")
+        .or_else(|| value.strip_prefix(r"\\?\"))
         .or_else(|| value.strip_prefix(r"\??\"))
     {
         let interface = interface.replace('#', "\\");
@@ -524,10 +525,10 @@ fn canonical_identity(value: &str) -> Option<String> {
         {
             segments.pop();
         }
-        return (!segments.is_empty()).then(|| segments.join("\\"));
+        value = (!segments.is_empty()).then(|| segments.join("\\"))?;
     }
 
-    // 只识别完整 WPD 包装，普通实例路径中的中间 USB 段必须原样保留。
+    // 接口解包后继续识别完整 WPD 包装；普通实例路径中的中间 USB 段仍原样保留。
     if let Some(storage) = value.strip_prefix(r"SWD\WPDBUSENUM\_??_USBSTOR")
         && (storage.is_empty() || storage.starts_with('\\') || storage.starts_with('#'))
     {

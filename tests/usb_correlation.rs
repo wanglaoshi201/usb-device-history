@@ -136,6 +136,26 @@ fn canonical_interface_joins_a_future_inventory_anchor() {
 }
 
 #[test]
+fn registry_escaped_usb_interface_joins_an_inventory_anchor() {
+    let anchor = inventory_instance(
+        "inventory",
+        r"USB\VID_1234&PID_5678\6&ABC&0&3",
+        "测试 USB 设备",
+    );
+    let mut interface = evidence(EvidenceAction::Seen, None, "interface");
+    interface.source_name = "USB DeviceClasses".to_string();
+    interface.device_instance = Some(
+        r"##?#USB#VID_1234&PID_5678#6&ABC&0&3#{A5DCBF10-6530-11D2-901F-00C04FB951ED}".to_string(),
+    );
+
+    let report = correlate_evidence(vec![interface, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
 fn direct_usbstor_inventory_anchors_matching_wpd_evidence() {
     let anchor = inventory_storage(
         "inventory",
@@ -151,6 +171,48 @@ fn direct_usbstor_inventory_anchors_matching_wpd_evidence() {
 
     assert_eq!(report.profiles.len(), 1);
     assert_eq!(report.profiles[0].display_name, "测试 U 盘");
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn registry_escaped_usbstor_interface_joins_an_inventory_anchor() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut interface = evidence(EvidenceAction::Seen, None, "interface");
+    interface.source_name = "MountedDevices".to_string();
+    interface.storage_id = Some(
+        r"##?#USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A#{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+            .to_string(),
+    );
+
+    let report = correlate_evidence(vec![interface, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn prefixed_wpd_interface_continues_to_usbstor_canonicalization() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
+    wpd.source_name = "WPD".to_string();
+    wpd.storage_id = Some(
+        r"\\?\SWD#WPDBUSENUM#_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A#{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
+            .to_string(),
+    );
+
+    let report = correlate_evidence(vec![wpd, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
     assert_eq!(report.profiles[0].evidence_ids.len(), 2);
     assert!(report.unmatched_evidence_ids.is_empty());
 }
