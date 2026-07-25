@@ -29,6 +29,7 @@ pub struct InstallTimestampReport {
 pub struct UsbEventScanReport {
     pub evidence: Vec<UsbEvidenceRecord>,
     pub sources: Vec<SourceStatus>,
+    pub truncated: bool,
 }
 
 #[derive(Default)]
@@ -88,26 +89,24 @@ impl ChannelEvidenceReport {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandidateDisposition {
-    Parse,
-    Lookahead,
-    Ignore,
-}
-
-/// 第 `limit + 1` 条仅用于确认确实超限，避免恰好达到上限时误报截断。
-fn candidate_disposition(position: usize, limit: usize) -> CandidateDisposition {
-    match position.cmp(&limit) {
-        std::cmp::Ordering::Less => CandidateDisposition::Parse,
-        std::cmp::Ordering::Equal => CandidateDisposition::Lookahead,
-        std::cmp::Ordering::Greater => CandidateDisposition::Ignore,
-    }
+/// 计算本批实际解析数，并把候选计数封顶在 `limit + 1`。
+fn apply_batch_limit(current: usize, returned: usize, limit: usize) -> (usize, bool, usize) {
+    let parse_count = returned.min(limit.saturating_sub(current));
+    let lookahead = returned > parse_count;
+    let candidate_count = current
+        .saturating_add(parse_count)
+        .min(limit)
+        .saturating_add(usize::from(lookahead));
+    (parse_count, lookahead, candidate_count)
 }
 
 /// Query Windows Event Logs natively for USB device installation timestamps
 /// No PowerShell or wevtutil spawning - uses Windows API directly
 pub fn get_install_timestamps() -> io::Result<InstallTimestampReport> {
-    let report = collect_usb_event_evidence();
+    legacy_report_from_scan(collect_usb_event_evidence())
+}
+
+fn legacy_report_from_scan(report: UsbEventScanReport) -> io::Result<InstallTimestampReport> {
     let mut timestamps = HashMap::new();
     for record in &report.evidence {
         let key = legacy_key(record);
@@ -115,10 +114,6 @@ pub fn get_install_timestamps() -> io::Result<InstallTimestampReport> {
             timestamps.entry(key).or_insert(time);
         }
     }
-    let truncated = report
-        .sources
-        .iter()
-        .any(|status| status.state == SourceState::Truncated);
     let unavailable = |status: &SourceStatus| {
         matches!(
             status.state,
@@ -147,21 +142,17 @@ pub fn get_install_timestamps() -> io::Result<InstallTimestampReport> {
     }
     Ok(InstallTimestampReport {
         timestamps,
-        truncated,
+        truncated: report.truncated,
     })
 }
 
 fn legacy_key(record: &UsbEvidenceRecord) -> Option<String> {
-    record
-        .device_instance
-        .as_deref()
-        .and_then(|value| {
-            value
-                .strip_prefix(r"USB\")
-                .or_else(|| value.strip_prefix(r"usb\"))
-        })
-        .map(str::to_ascii_uppercase)
-        .or_else(|| record.storage_id.as_ref().map(|_| "USBSTOR".to_string()))
+    if let Some(device_instance) = record.device_instance.as_deref() {
+        let normalized = device_instance.trim().to_ascii_uppercase();
+        normalized.strip_prefix(r"USB\").map(str::to_string)
+    } else {
+        record.storage_id.as_ref().map(|_| "USBSTOR".to_string())
+    }
 }
 
 /// 独立扫描 DriverFrameworks 与 System 通道；任一失败不阻断另一通道。
@@ -176,10 +167,15 @@ pub fn collect_usb_event_evidence() -> UsbEventScanReport {
         driver.status(DRIVER_SOURCE, DRIVER_CHANNEL),
         system.status(SYSTEM_SOURCE, SYSTEM_CHANNEL),
     ];
+    let truncated = driver.truncated || system.truncated;
     let mut evidence = Vec::with_capacity(driver.evidence.len() + system.evidence.len());
     evidence.extend(driver.evidence);
     evidence.extend(system.evidence);
-    UsbEventScanReport { evidence, sources }
+    UsbEventScanReport {
+        evidence,
+        sources,
+        truncated,
+    }
 }
 
 fn windows_error(context: &str, error: windows::core::Error) -> io::Error {
@@ -222,22 +218,20 @@ fn query_channel_evidence(channel: &str, query: &str, context: &str) -> ChannelE
         let mut returned = 0u32;
         match unsafe { EvtNext(results, &mut handles, 0, 0, &mut returned) } {
             Ok(()) => {
-                let batch_start = report.candidates;
-                report.candidates += returned as usize;
+                let (parse_count, lookahead, candidate_count) =
+                    apply_batch_limit(report.candidates, returned as usize, MAX_EVENTS_PER_CHANNEL);
+                report.candidates = candidate_count;
                 for (index, raw_handle) in handles.into_iter().take(returned as usize).enumerate() {
                     let event = EVT_HANDLE(raw_handle);
-                    match candidate_disposition(batch_start + index, MAX_EVENTS_PER_CHANNEL) {
-                        CandidateDisposition::Parse => {
-                            report.retain(parse_evidence_event(channel, &event));
-                        }
-                        CandidateDisposition::Lookahead => report.truncated = true,
-                        CandidateDisposition::Ignore => {}
+                    if index < parse_count {
+                        report.retain(parse_evidence_event(channel, &event));
                     }
                     // 即使本批超过上限，EvtNext 已交付的每个句柄也必须逐一关闭。
                     unsafe {
                         let _ = EvtClose(event);
                     }
                 }
+                report.truncated |= lookahead;
                 if report.truncated || returned == 0 {
                     break;
                 }
@@ -257,8 +251,12 @@ fn query_channel_evidence(channel: &str, query: &str, context: &str) -> ChannelE
 
 /// 将事件 XML 转换成 USB 安装时间；通用 PnP 通道里的非 USB 事件正常跳过。
 pub fn parse_install_event_xml(xml: &str) -> io::Result<Option<(String, DateTime<Utc>)>> {
-    let Some(record) = parse_usb_event_xml("USB 事件日志", xml)? else {
-        return Ok(None);
+    let record = match parse_usb_event_xml("USB 事件日志", xml)? {
+        Some(record) => record,
+        None if contains_structured_usb_marker(xml) => {
+            return Err(invalid_data("USB 事件缺少可识别的设备实例"));
+        }
+        None => return Ok(None),
     };
     let key = legacy_key(&record)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "USB 事件身份无效"))?;
@@ -270,15 +268,17 @@ pub fn parse_install_event_xml(xml: &str) -> io::Result<Option<(String, DateTime
 
 /// 将 Windows `EvtRender` 的标准事件 XML 转为可追溯的 USB 证据。
 pub fn parse_usb_event_xml(channel: &str, xml: &str) -> io::Result<Option<UsbEvidenceRecord>> {
-    let provider = extract_start_tag(xml, "Provider")
+    let system = extract_unique_element_content(xml, "System").unwrap_or_default();
+    let event_data = extract_unique_element_content(xml, "EventData").unwrap_or_default();
+    let provider = extract_start_tag(system, "Provider")
         .and_then(|tag| extract_attribute(tag, "Name"))
         .map(xml_unescape);
-    let event_id = extract_element_text(xml, "EventID").map(xml_unescape);
-    let record_id = extract_element_text(xml, "EventRecordID").map(xml_unescape);
-    let original_time = extract_start_tag(xml, "TimeCreated")
+    let event_id = extract_element_text(system, "EventID").map(xml_unescape);
+    let record_id = extract_element_text(system, "EventRecordID").map(xml_unescape);
+    let original_time = extract_start_tag(system, "TimeCreated")
         .and_then(|tag| extract_attribute(tag, "SystemTime"))
         .map(xml_unescape);
-    let data = extract_named_data(xml);
+    let data = extract_named_data(event_data);
 
     const IDENTITY_FIELDS: [&str; 6] = [
         "DeviceInstanceId",
@@ -306,8 +306,7 @@ pub fn parse_usb_event_xml(channel: &str, xml: &str) -> io::Result<Option<UsbEvi
             };
         }
         let usb_hint = is_candidate_usb_event(channel, provider.as_deref(), event_id.as_deref())
-            || data.iter().any(|(_, value)| contains_usb_marker(value))
-            || contains_usb_marker(xml);
+            || data.iter().any(|(_, value)| contains_usb_marker(value));
         return if usb_hint {
             Err(invalid_data("USB 事件缺少可识别的设备实例"))
         } else {
@@ -419,9 +418,14 @@ fn contains_usb_marker(value: &str) -> bool {
     upper.contains("USB")
 }
 
+fn contains_structured_usb_marker(value: &str) -> bool {
+    let upper = value.to_ascii_uppercase();
+    upper.contains(r"USB\") || upper.contains(r"USBSTOR\")
+}
+
 fn is_structured_usb_identity(value: &str) -> bool {
     let upper = value.trim().to_ascii_uppercase();
-    upper.starts_with(r"USB\") || upper.starts_with(r"USBSTOR\") || upper.contains("VID_")
+    upper.starts_with(r"USB\") || upper.starts_with(r"USBSTOR\")
 }
 
 fn is_candidate_usb_event(channel: &str, provider: Option<&str>, event_id: Option<&str>) -> bool {
@@ -460,55 +464,77 @@ fn extract_start_tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// 从开始标签读取单引号或双引号属性。
+/// 逐个读取属性；属性值中的伪 `Name=` 文本不会被当成属性。
 fn extract_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
-    let upper = tag.to_ascii_uppercase();
-    let wanted = name.to_ascii_uppercase();
-    let mut offset = 0;
-    while let Some(relative) = upper[offset..].find(&wanted) {
-        let start = offset + relative;
-        let before_ok = start == 0
-            || bytes
-                .get(start.wrapping_sub(1))
-                .is_some_and(u8::is_ascii_whitespace);
-        let mut cursor = start + wanted.len();
-        let after_ok = bytes
-            .get(cursor)
-            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'=');
-        if before_ok && after_ok {
-            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                cursor += 1;
-            }
-            if bytes.get(cursor) != Some(&b'=') {
-                offset = cursor;
-                continue;
-            }
-            cursor += 1;
-            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                cursor += 1;
-            }
-            let quote = *bytes.get(cursor)?;
-            if quote != b'\'' && quote != b'"' {
-                return None;
-            }
-            cursor += 1;
-            let end = bytes[cursor..].iter().position(|byte| *byte == quote)? + cursor;
-            return Some(&tag[cursor..end]);
-        }
-        offset = cursor;
+    let mut cursor = 1;
+    while bytes
+        .get(cursor)
+        .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b'>' | b'/'))
+    {
+        cursor += 1;
     }
-    None
+    loop {
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if !bytes
+            .get(cursor)
+            .is_some_and(|byte| !matches!(byte, b'>' | b'/'))
+        {
+            return None;
+        }
+        let attribute_start = cursor;
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b'=' | b'>' | b'/'))
+        {
+            cursor += 1;
+        }
+        let attribute_name = &tag[attribute_start..cursor];
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if bytes.get(cursor) != Some(&b'=') {
+            return None;
+        }
+        cursor += 1;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        let quote = *bytes.get(cursor)?;
+        if !matches!(quote, b'\'' | b'"') {
+            return None;
+        }
+        cursor += 1;
+        let value_start = cursor;
+        let value_end = bytes[cursor..].iter().position(|byte| *byte == quote)? + cursor;
+        if attribute_name.eq_ignore_ascii_case(name) {
+            return Some(&tag[value_start..value_end]);
+        }
+        cursor = value_end + 1;
+    }
 }
 
 fn extract_element_text<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    extract_unique_element_content(xml, name).map(str::trim)
+}
+
+/// 提取唯一同名元素内容，避免作用域被第二个伪节点覆盖。
+fn extract_unique_element_content<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let start_tag = extract_start_tag(xml, name)?;
     let start = xml.as_ptr() as usize;
     let content_start = start_tag.as_ptr() as usize - start + start_tag.len();
     let upper = xml.to_ascii_uppercase();
     let closing = format!("</{}>", name.to_ascii_uppercase());
     let end = upper[content_start..].find(&closing)? + content_start;
-    Some(xml[content_start..end].trim())
+    let after = end + closing.len();
+    if extract_start_tag(&xml[content_start..end], name).is_some()
+        || extract_start_tag(&xml[after..], name).is_some()
+    {
+        return None;
+    }
+    Some(&xml[content_start..end])
 }
 
 fn extract_named_data(xml: &str) -> Vec<(String, String)> {
@@ -550,8 +576,10 @@ fn xml_unescape(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CandidateDisposition, ChannelEvidenceReport, candidate_disposition};
-    use crate::app::SourceState;
+    use super::{
+        ChannelEvidenceReport, UsbEventScanReport, apply_batch_limit, legacy_report_from_scan,
+    };
+    use crate::app::{SourceState, SourceStatus};
     use crate::usb::model::{EvidenceAction, UsbEvidenceRecord};
     use std::io;
 
@@ -591,21 +619,33 @@ mod tests {
     }
 
     #[test]
-    fn lookahead_only_marks_limit_plus_one_as_truncated() {
-        let limit = 3;
-        assert_eq!(
-            (0..limit)
-                .map(|position| candidate_disposition(position, limit))
-                .collect::<Vec<_>>(),
-            vec![CandidateDisposition::Parse; limit]
-        );
-        assert_eq!(
-            candidate_disposition(limit, limit),
-            CandidateDisposition::Lookahead
-        );
-        assert_eq!(
-            candidate_disposition(limit + 1, limit),
-            CandidateDisposition::Ignore
-        );
+    fn batch_limit_counts_only_parsed_items_and_one_lookahead() {
+        assert_eq!(apply_batch_limit(4_992, 64, 5_000), (8, true, 5_001));
+        assert_eq!(apply_batch_limit(4_992, 8, 5_000), (8, false, 5_000));
+    }
+
+    #[test]
+    fn legacy_truncation_is_independent_from_failed_source_state() {
+        let mut channel = ChannelEvidenceReport {
+            truncated: true,
+            ..Default::default()
+        };
+        channel.retain(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "broken event",
+        )));
+        let status = channel.status("测试事件日志", "System");
+        assert_eq!(status.state, SourceState::Failed);
+
+        let legacy = legacy_report_from_scan(UsbEventScanReport {
+            evidence: Vec::new(),
+            sources: vec![
+                status,
+                SourceStatus::new("另一事件日志", SourceState::Empty),
+            ],
+            truncated: true,
+        })
+        .unwrap();
+        assert!(legacy.truncated);
     }
 }

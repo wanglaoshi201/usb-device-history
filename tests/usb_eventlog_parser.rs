@@ -126,6 +126,72 @@ fn maps_usbstor_identity_without_fabricating_device_instance() {
 }
 
 #[test]
+fn reads_only_system_and_event_data_scopes_without_attribute_spoofing() {
+    let xml = r#"
+        <Event>
+          <UserData>
+            <Provider Name='Fake-Provider'/>
+            <EventID>999</EventID>
+            <EventRecordID>999</EventRecordID>
+            <TimeCreated SystemTime='not-a-time'/>
+            <Data Name='DeviceInstanceId'>USB\VID_9999&amp;PID_9999\FAKE</Data>
+            <Data Name='Action'>Disconnected</Data>
+          </UserData>
+          <System>
+            <Provider Name="Real-Provider"/>
+            <EventID>2003</EventID>
+            <EventRecordID>42</EventRecordID>
+            <TimeCreated SystemTime="2026-07-25T01:02:03Z"/>
+          </System>
+          <EventData>
+            <Data Name="DeviceInstanceId">USB\VID_0781&amp;PID_5591\SERIAL-A</Data>
+            <Data Hint="decoy Name='Action'" Name="Note">Disconnected</Data>
+            <Data Name="Action">Connected</Data>
+          </EventData>
+          <EventID>777</EventID>
+        </Event>
+    "#;
+    let record = parse_usb_event_xml(DRIVER_CHANNEL, xml).unwrap().unwrap();
+
+    assert_eq!(record.source_name, "Real-Provider");
+    assert_eq!(record.source_record_id.as_deref(), Some("42"));
+    assert_eq!(record.action, EvidenceAction::Connected);
+    assert_eq!(record.vid.as_deref(), Some("0781"));
+    assert_eq!(record.pid.as_deref(), Some("5591"));
+    assert!(record.raw_fields.contains(&(
+        "DeviceInstanceId".to_string(),
+        r"USB\VID_0781&PID_5591\SERIAL-A".to_string()
+    )));
+    assert!(!record.raw_fields.iter().any(|(_, value)| value == "FAKE"));
+}
+
+#[test]
+fn legacy_key_is_case_insensitive_and_normalized_to_uppercase() {
+    let xml = r#"
+        <Event><System><TimeCreated SystemTime='2026-07-25T01:02:03Z'/></System>
+        <EventData><Data Name='DeviceInstanceId'>Usb\Vid_0781&amp;Pid_5591\Serial-A</Data>
+        </EventData></Event>
+    "#;
+
+    assert_eq!(
+        parse_install_event_xml(xml).unwrap().unwrap().0,
+        r"VID_0781&PID_5591\SERIAL-A"
+    );
+}
+
+#[test]
+fn skips_non_usb_identity_that_only_contains_vid_pid() {
+    let xml = r#"
+        <Event><System><Provider Name='Microsoft-Windows-Kernel-PnP'/>
+        <EventID>400</EventID><TimeCreated SystemTime='2026-07-25T01:02:03Z'/></System>
+        <EventData><Data Name='DeviceInstanceId'>HID\VID_1234&amp;PID_5678\X</Data>
+        </EventData></Event>
+    "#;
+
+    assert!(parse_usb_event_xml("System", xml).unwrap().is_none());
+}
+
+#[test]
 fn rejects_usb_event_without_identity_or_valid_system_time() {
     let missing_identity = r#"
         <Event><System><Provider Name='Microsoft-Windows-DriverFrameworks-UserMode'/>
@@ -170,7 +236,10 @@ fn skips_non_usb_pnp_events_without_marking_the_source_failed() {
     let xml = r#"
         <Event>
           <System><EventID>400</EventID><TimeCreated SystemTime='2026-07-24T01:02:03Z'/></System>
-          <EventData><Data Name='DeviceInstanceId'>PCI\VEN_8086&amp;DEV_1234</Data></EventData>
+          <EventData>
+            <Data Name='DeviceInstanceId'>PCI\VEN_8086&amp;DEV_1234</Data>
+            <Data Name='Message'>USB controller related text</Data>
+          </EventData>
         </Event>
     "#;
 
