@@ -4,25 +4,15 @@ use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows::core::PWSTR;
 
 use crate::ScanReport;
-use crate::app::UsbScanReport;
 use crate::browser::BrowserScanReport;
 use crate::network::NetworkScanReport;
 use crate::presentation::{
     browser_row_values, browser_scan_summary, network_row_values, network_scan_summary,
-    source_status_text, usb_row_values, usb_scan_summary,
+    source_status_text,
 };
 
 use super::{Page, WindowState, set_text, wide};
 
-pub(super) const USB_COLUMNS: [(&str, i32); 7] = [
-    ("类别", 85),
-    ("设备名称", 205),
-    ("VID:PID", 90),
-    ("序列号", 155),
-    ("厂商", 120),
-    ("安装时间", 145),
-    ("来源", 125),
-];
 pub(super) const NETWORK_COLUMNS: [(&str, i32); 7] = [
     ("时间", 145),
     ("类型", 105),
@@ -42,7 +32,7 @@ pub(super) const BROWSER_COLUMNS: [(&str, i32); 7] = [
     ("来源", 200),
 ];
 
-pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32); 7]) {
+pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32)]) {
     unsafe {
         SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
     }
@@ -66,24 +56,25 @@ pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32); 7]) {
     }
 }
 
-/// 按需向浏览器虚拟列表提供当前可见单元格文本，并处理三类列表的表头排序。
+/// 按需向浏览器虚拟列表提供当前可见单元格文本，并处理网络和浏览器排序。
+///
+/// USB 专用虚拟列表由 `ui::usb` 在进入本函数前处理，避免共享列表与深度视图
+/// 同时响应同一条通知。
 pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) {
     if lparam.0 == 0 {
         return;
     }
     let header = unsafe { &*(lparam.0 as *const NMHDR) };
-    if header.code == LVN_COLUMNCLICK
-        && (header.hwndFrom == state.list || header.hwndFrom == state.browser_list)
-    {
+    let network_list = state.page == Page::Network && header.hwndFrom == state.list;
+    let browser_list = state.page == Page::Browser && header.hwndFrom == state.browser_list;
+    if header.code == LVN_COLUMNCLICK && (network_list || browser_list) {
         let notification = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
         if notification.iSubItem >= 0 {
             unsafe { sort_current_page(state, notification.iSubItem as usize) };
         }
         return;
     }
-    if header.code == LVN_ITEMCHANGED
-        && (header.hwndFrom == state.list || header.hwndFrom == state.browser_list)
-    {
+    if header.code == LVN_ITEMCHANGED && (network_list || browser_list) {
         let notification = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
         if notification.iItem >= 0 && notification.uNewState & LVIS_SELECTED.0 != 0 {
             unsafe { show_selected_details(state, notification.iItem as usize) };
@@ -119,26 +110,6 @@ unsafe fn show_selected_details(state: &WindowState, row: usize) {
         return;
     };
     let text = match state.page {
-        Page::Usb => report
-            .usb
-            .devices
-            .iter()
-            .filter(|device| state.filter.matches_usb(device))
-            .nth(row)
-            .map(|device| {
-                let values = usb_row_values(device);
-                format!(
-                    "设备名称：{}\r\n类别：{}\r\nVID:PID：{}\r\n序列号：{}\r\n厂商：{}\r\n安装时间：{}\r\n时间来源：{}\r\n注册表设备标识：{}\r\n\r\n判读提示：这是设备库存和可归属的安装时间，不代表系统完整保存了每次插入或拔出。",
-                    values[1],
-                    values[0],
-                    values[2],
-                    values[3],
-                    values[4],
-                    values[5],
-                    values[6],
-                    device.vendor_product
-                )
-            }),
         Page::Network => report
             .network
             .events
@@ -180,7 +151,7 @@ unsafe fn show_selected_details(state: &WindowState, row: usize) {
 }
 
 unsafe fn sort_current_page(state: &mut WindowState, column: usize) {
-    if !matches!(state.page, Page::Usb | Page::Network | Page::Browser) || column >= 7 {
+    if !matches!(state.page, Page::Network | Page::Browser) || column >= 7 {
         return;
     }
     if state.sort_page == Some(state.page) && state.sort_column == column {
@@ -193,15 +164,6 @@ unsafe fn sort_current_page(state: &mut WindowState, column: usize) {
     let ascending = state.sort_ascending;
     if let Some(report) = state.report.as_mut() {
         match state.page {
-            Page::Usb => {
-                report
-                    .usb
-                    .devices
-                    .sort_by_cached_key(|device| usb_row_values(device)[column].to_lowercase());
-                if !ascending {
-                    report.usb.devices.reverse();
-                }
-            }
             Page::Network => {
                 report
                     .network
@@ -225,7 +187,6 @@ unsafe fn sort_current_page(state: &mut WindowState, column: usize) {
     }
     if let Some(report) = state.report.as_ref() {
         match state.page {
-            Page::Usb => unsafe { render_usb_report(state, &report.usb) },
             Page::Network => unsafe { render_network_report(state, &report.network) },
             Page::Browser => unsafe { render_browser_report(state, &report.browser) },
             _ => {}
@@ -243,55 +204,6 @@ unsafe fn copy_to_list_buffer(item: &LVITEMW, value: &str) {
     let length = text.len().min(buffer.len().saturating_sub(1));
     buffer[..length].copy_from_slice(&text[..length]);
     buffer[length] = 0;
-}
-
-pub(super) unsafe fn render_usb_report(state: &WindowState, report: &UsbScanReport) {
-    unsafe { set_list_columns(state.list, &USB_COLUMNS) };
-    let mut row_index = 0;
-    for device in report
-        .devices
-        .iter()
-        .filter(|device| state.filter.matches_usb(device))
-    {
-        let values = usb_row_values(device);
-        unsafe { insert_list_row(state.list, row_index, &values) };
-        row_index += 1;
-    }
-
-    let mut details = report
-        .sources
-        .iter()
-        .map(source_status_text)
-        .collect::<Vec<_>>();
-    if report.current_removable_drives.is_empty() {
-        details.push("当前可移动盘：未检测到".to_string());
-    } else {
-        let drives = report
-            .current_removable_drives
-            .iter()
-            .map(|(letter, label, file_system)| {
-                format!(
-                    "{} {} {}",
-                    letter,
-                    label.as_deref().unwrap_or(""),
-                    file_system.as_deref().unwrap_or("")
-                )
-                .trim()
-                .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("；");
-        details.push(format!("当前可移动盘：{drives}"));
-    }
-    let _ = set_text(state.details, &details.join("\r\n"));
-    let _ = set_text(
-        state.status,
-        &format!(
-            "{}；当前筛选显示 {} 条。",
-            usb_scan_summary(report),
-            row_index
-        ),
-    );
 }
 
 pub(super) unsafe fn render_network_report(state: &WindowState, report: &NetworkScanReport) {

@@ -22,9 +22,10 @@ use crate::presentation::{
 use crate::{ScanReport, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
 mod tables;
+mod usb;
 use tables::{
     BROWSER_COLUMNS, handle_notify, render_browser_report, render_network_report,
-    render_source_details, render_usb_report, set_list_columns,
+    render_source_details, set_list_columns,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
@@ -38,6 +39,9 @@ const ID_REFRESH: i32 = 200;
 const ID_ADMIN_RESCAN: i32 = 201;
 const ID_APPLY_FILTER: i32 = 202;
 const ID_CLEAR_FILTER: i32 = 203;
+const ID_SEARCH: i32 = 210;
+const ID_DATE_FROM: i32 = 211;
+const ID_DATE_TO: i32 = 212;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -54,6 +58,7 @@ struct WindowState {
     title: HWND,
     list: HWND,
     browser_list: HWND,
+    usb: usb::UsbControls,
     details: HWND,
     placeholder: HWND,
     status: HWND,
@@ -85,7 +90,7 @@ pub fn run() -> Result<()> {
         let _ = SetProcessDPIAware();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
         })
         .ok()?;
 
@@ -171,13 +176,16 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             if let Some(state) = unsafe { window_state(window) } {
                 let id = (wparam.0 & 0xffff) as i32;
-                unsafe { handle_command(window, state, id) };
+                let notification = ((wparam.0 >> 16) & 0xffff) as u16;
+                unsafe { handle_command(window, state, id, notification) };
             }
             LRESULT(0)
         }
         WM_NOTIFY => {
             if let Some(state) = unsafe { window_state(window) } {
-                unsafe { handle_notify(state, lparam) };
+                if !unsafe { usb::handle_notify(state, lparam) } {
+                    unsafe { handle_notify(state, lparam) };
+                }
             }
             LRESULT(0)
         }
@@ -197,7 +205,12 @@ unsafe extern "system" fn window_proc(
                     Ok(ScanMessage::Failed(message)) => {
                         state.scanning = false;
                         let _ = unsafe { EnableWindow(state.refresh, true) };
-                        let _ = set_text(state.status, message);
+                        let message = if state.page == Page::Usb {
+                            format!("{message} {}", usb::USB_FIXED_WARNING)
+                        } else {
+                            message.to_string()
+                        };
+                        let _ = set_text(state.status, &message);
                     }
                     _ => {}
                 }
@@ -208,7 +221,12 @@ unsafe extern "system" fn window_proc(
             if let Some(state) = unsafe { window_state(window) }
                 && let Ok(ScanMessage::Progress(progress)) = state.receiver.try_recv()
             {
-                let _ = set_text(state.status, progress);
+                let text = if state.page == Page::Usb {
+                    format!("{progress} {}", usb::USB_FIXED_WARNING)
+                } else {
+                    progress.to_string()
+                };
+                let _ = set_text(state.status, &text);
             }
             LRESULT(0)
         }
@@ -251,9 +269,9 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         unsafe { create_static(parent, w!("开始："))? },
         unsafe { create_static(parent, w!("结束："))? },
     ];
-    let search = unsafe { create_edit(parent, 210)? };
-    let date_from = unsafe { create_edit(parent, 211)? };
-    let date_to = unsafe { create_edit(parent, 212)? };
+    let search = unsafe { create_edit(parent, ID_SEARCH)? };
+    let date_from = unsafe { create_edit(parent, ID_DATE_FROM)? };
+    let date_to = unsafe { create_edit(parent, ID_DATE_TO)? };
     let apply_filter = unsafe { create_button(parent, ID_APPLY_FILTER, w!("筛选"))? };
     let clear_filter = unsafe { create_button(parent, ID_CLEAR_FILTER, w!("清除"))? };
 
@@ -296,6 +314,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         );
         set_list_columns(browser_list, &BROWSER_COLUMNS);
     }
+    let usb = unsafe { usb::UsbControls::create(parent)? };
 
     let details = unsafe {
         create_control(
@@ -324,6 +343,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         title,
         list,
         browser_list,
+        usb,
         details,
         placeholder,
         status,
@@ -415,7 +435,7 @@ unsafe fn create_control(
     }
 }
 
-unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32) {
+unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32, notification: u16) {
     match id {
         ID_NAV_OVERVIEW => unsafe { show_page(window, state, Page::Overview) },
         ID_NAV_USB => unsafe { show_page(window, state, Page::Usb) },
@@ -424,32 +444,45 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32) {
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
         ID_REFRESH => unsafe { start_scan(window, state) },
         ID_ADMIN_RESCAN => unsafe { launch_elevated_copy(window) },
-        ID_APPLY_FILTER => unsafe { apply_filter(window, state) },
+        ID_APPLY_FILTER => unsafe { apply_filter(window, state, true) },
         ID_CLEAR_FILTER => unsafe { clear_filter(window, state) },
+        usb::ID_USB_ACTION_FILTER | usb::ID_USB_CONFIDENCE_FILTER
+            if notification == CBN_SELCHANGE as u16 && state.page == Page::Usb =>
+        unsafe { apply_filter(window, state, false) },
+        ID_SEARCH | ID_DATE_FROM | ID_DATE_TO
+            if notification == EN_CHANGE as u16 && state.page == Page::Usb =>
+        {
+            // 编辑日期时中间文本可能暂时无效；静默保留上一次有效筛选，按钮提交时再提示。
+            unsafe { apply_filter(window, state, false) }
+        }
         _ => {}
     }
 }
 
-unsafe fn apply_filter(window: HWND, state: &mut WindowState) {
+unsafe fn apply_filter(window: HWND, state: &mut WindowState, show_error: bool) {
     let query = unsafe { get_text(state.search) };
     let from = unsafe { get_text(state.date_from) };
     let to = unsafe { get_text(state.date_to) };
-    match HistoryFilter::parse(&query, &from, &to) {
-        Ok(filter) => {
+    let result = if state.page == Page::Usb {
+        unsafe { usb::apply_filter(state, &query, &from, &to) }
+    } else {
+        HistoryFilter::parse(&query, &from, &to).map(|filter| {
             state.filter = filter;
             unsafe { show_page(window, state, state.page) };
-        }
-        Err(message) => {
-            let message = wide(&message);
-            let _ = unsafe {
-                MessageBoxW(
-                    window,
-                    PCWSTR(message.as_ptr()),
-                    w!("筛选条件有误"),
-                    MB_OK | MB_ICONWARNING,
-                )
-            };
-        }
+        })
+    };
+    if let Err(message) = result
+        && show_error
+    {
+        let message = wide(&message);
+        let _ = unsafe {
+            MessageBoxW(
+                window,
+                PCWSTR(message.as_ptr()),
+                w!("筛选条件有误"),
+                MB_OK | MB_ICONWARNING,
+            )
+        };
     }
 }
 
@@ -458,7 +491,12 @@ unsafe fn clear_filter(window: HWND, state: &mut WindowState) {
         let _ = unsafe { SetWindowTextW(control, PCWSTR::null()) };
     }
     state.filter = HistoryFilter::default();
-    unsafe { show_page(window, state, state.page) };
+    unsafe { usb::clear_filter_controls(state) };
+    if state.page == Page::Usb {
+        let _ = unsafe { usb::apply_filter(state, "", "", "") };
+    } else {
+        unsafe { show_page(window, state, state.page) };
+    }
 }
 
 /// 后台读取 Windows 数据源，完成后只向窗口投递一个轻量通知消息。
@@ -468,10 +506,15 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     }
     state.scanning = true;
     let _ = unsafe { EnableWindow(state.refresh, false) };
-    let _ = set_text(
-        state.status,
-        "正在读取 USB、网络和浏览器历史；窗口可继续操作……",
-    );
+    let status = if state.page == Page::Usb {
+        format!(
+            "正在读取 USB、网络和浏览器历史；窗口可继续操作…… {}",
+            usb::USB_FIXED_WARNING
+        )
+    } else {
+        "正在读取 USB、网络和浏览器历史；窗口可继续操作……".to_string()
+    };
+    let _ = set_text(state.status, &status);
     let sender = state.sender.clone();
     let window_handle = window.0 as usize;
     let include_all_users = state.include_all_users;
@@ -494,9 +537,10 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
 
 unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     state.page = page;
-    let show_standard_list = matches!(page, Page::Usb | Page::Network);
+    let show_standard_list = page == Page::Network;
     let show_browser_list = page == Page::Browser;
-    let show_details = show_standard_list || show_browser_list || page == Page::Sources;
+    let show_details =
+        page == Page::Usb || show_standard_list || show_browser_list || page == Page::Sources;
     let show_placeholder = !show_details;
     let show_filters = matches!(page, Page::Usb | Page::Network | Page::Browser);
 
@@ -512,6 +556,7 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
             if show_browser_list { SW_SHOW } else { SW_HIDE },
         )
     };
+    unsafe { state.usb.set_visible(page == Page::Usb) };
     let _ = unsafe { ShowWindow(state.details, if show_details { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe {
         ShowWindow(
@@ -531,6 +576,14 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
         state.filter_labels[2],
     ] {
         let _ = unsafe { ShowWindow(control, if show_filters { SW_SHOW } else { SW_HIDE }) };
+    }
+    if matches!(page, Page::Network | Page::Browser) {
+        let query = unsafe { get_text(state.search) };
+        let from = unsafe { get_text(state.date_from) };
+        let to = unsafe { get_text(state.date_to) };
+        if let Ok(filter) = HistoryFilter::parse(&query, &from, &to) {
+            state.filter = filter;
+        }
     }
 
     match page {
@@ -563,8 +616,11 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
         }
         Page::Usb => {
             let _ = set_text(state.title, "USB 设备历史（非完整插拔日志）");
-            if let Some(report) = state.report.as_ref() {
-                unsafe { render_usb_report(state, &report.usb) };
+            let query = unsafe { get_text(state.search) };
+            let from = unsafe { get_text(state.date_from) };
+            let to = unsafe { get_text(state.date_to) };
+            if unsafe { usb::apply_filter(state, &query, &from, &to) }.is_err() {
+                unsafe { usb::render(state) };
             }
         }
         Page::Network => {
@@ -618,15 +674,29 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
         MoveWindow(
             state.status,
             content_x,
-            height - 34,
+            height - 48,
             content_width,
-            22,
+            36,
             true,
         )
     };
 
-    if matches!(state.page, Page::Usb | Page::Network | Page::Browser) {
-        let list_height = (height - 290).max(140);
+    if state.page == Page::Usb {
+        let details_height = (height / 4).clamp(115, 170);
+        let details_top = height - 58 - details_height;
+        unsafe { state.usb.layout(content_x, content_width, details_top) };
+        let _ = unsafe {
+            MoveWindow(
+                state.details,
+                content_x,
+                details_top,
+                content_width,
+                details_height,
+                true,
+            )
+        };
+    } else if matches!(state.page, Page::Network | Page::Browser) {
+        let list_height = (height - 305).max(130);
         let active_list = if state.page == Page::Browser {
             state.browser_list
         } else {
@@ -639,7 +709,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
                 content_x,
                 108 + list_height,
                 content_width,
-                height - list_height - 153,
+                height - list_height - 166,
                 true,
             )
         };
@@ -650,7 +720,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
                 content_x,
                 65,
                 content_width,
-                height - 115,
+                height - 125,
                 true,
             )
         };
@@ -660,7 +730,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
                 content_x,
                 75,
                 content_width,
-                height - 125,
+                height - 135,
                 true,
             )
         };
