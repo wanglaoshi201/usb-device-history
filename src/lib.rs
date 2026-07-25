@@ -6,6 +6,7 @@ pub mod app;
 pub mod browser;
 pub mod device;
 pub mod eventlog;
+pub mod filter;
 pub mod mounted;
 pub mod network;
 pub mod presentation;

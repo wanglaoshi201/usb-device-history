@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,15 +11,17 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, PCWSTR, PWSTR, Result, w};
+use windows::core::{Error, PCWSTR, Result, w};
 
 use crate::ScanReport;
-use crate::app::{SourceState, UsbScanReport};
-use crate::browser::BrowserScanReport;
-use crate::network::NetworkScanReport;
-use crate::presentation::{
-    browser_row_values, browser_scan_summary, network_row_values, network_scan_summary,
-    source_status_text, usb_row_values, usb_scan_summary,
+use crate::app::SourceState;
+use crate::filter::HistoryFilter;
+use crate::presentation::{browser_scan_summary, network_scan_summary, usb_scan_summary};
+
+mod tables;
+use tables::{
+    BROWSER_COLUMNS, handle_notify, render_browser_report, render_network_report,
+    render_source_details, render_usb_report, set_list_columns,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
@@ -31,34 +34,8 @@ const ID_NAV_BROWSER: i32 = 103;
 const ID_NAV_SOURCES: i32 = 104;
 const ID_REFRESH: i32 = 200;
 const ID_ADMIN_RESCAN: i32 = 201;
-
-const USB_COLUMNS: [(&str, i32); 7] = [
-    ("类别", 85),
-    ("设备名称", 205),
-    ("VID:PID", 90),
-    ("序列号", 155),
-    ("厂商", 120),
-    ("安装时间", 145),
-    ("来源", 125),
-];
-const NETWORK_COLUMNS: [(&str, i32); 7] = [
-    ("时间", 145),
-    ("类型", 105),
-    ("状态", 80),
-    ("网络名称 / SSID", 155),
-    ("网卡 / 说明", 175),
-    ("失败或断开原因", 200),
-    ("来源", 145),
-];
-const BROWSER_COLUMNS: [(&str, i32); 7] = [
-    ("访问时间", 145),
-    ("浏览器", 105),
-    ("配置", 100),
-    ("页面标题", 180),
-    ("域名", 145),
-    ("完整 URL", 280),
-    ("来源", 200),
-];
+const ID_APPLY_FILTER: i32 = 202;
+const ID_CLEAR_FILTER: i32 = 203;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -80,10 +57,21 @@ struct WindowState {
     status: HWND,
     refresh: HWND,
     admin_rescan: HWND,
+    search: HWND,
+    date_from: HWND,
+    date_to: HWND,
+    apply_filter: HWND,
+    clear_filter: HWND,
+    filter_labels: [HWND; 3],
     nav_buttons: [HWND; 5],
     sender: Sender<ScanReport>,
     receiver: Receiver<ScanReport>,
     report: Option<ScanReport>,
+    filter: HistoryFilter,
+    browser_indices: RefCell<Vec<usize>>,
+    sort_page: Option<Page>,
+    sort_column: usize,
+    sort_ascending: bool,
     scanning: bool,
 }
 
@@ -227,6 +215,16 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
     let admin_rescan = unsafe { create_button(parent, ID_ADMIN_RESCAN, w!("管理员重扫"))? };
     let _ = unsafe { ShowWindow(admin_rescan, SW_HIDE) };
+    let filter_labels = [
+        unsafe { create_static(parent, w!("搜索："))? },
+        unsafe { create_static(parent, w!("开始："))? },
+        unsafe { create_static(parent, w!("结束："))? },
+    ];
+    let search = unsafe { create_edit(parent, 210)? };
+    let date_from = unsafe { create_edit(parent, 211)? };
+    let date_to = unsafe { create_edit(parent, 212)? };
+    let apply_filter = unsafe { create_button(parent, ID_APPLY_FILTER, w!("筛选"))? };
+    let clear_filter = unsafe { create_button(parent, ID_CLEAR_FILTER, w!("清除"))? };
 
     let list = unsafe {
         create_control(
@@ -300,10 +298,21 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         status,
         refresh,
         admin_rescan,
+        search,
+        date_from,
+        date_to,
+        apply_filter,
+        clear_filter,
+        filter_labels,
         nav_buttons,
         sender,
         receiver,
         report: None,
+        filter: HistoryFilter::default(),
+        browser_indices: RefCell::new(Vec::new()),
+        sort_page: None,
+        sort_column: 0,
+        sort_ascending: true,
         scanning: false,
     })
 }
@@ -330,6 +339,19 @@ unsafe fn create_static(parent: HWND, text: PCWSTR) -> Result<HWND> {
             WS_CHILD | WS_VISIBLE,
             parent,
             0,
+        )
+    }
+}
+
+unsafe fn create_edit(parent: HWND, id: i32) -> Result<HWND> {
+    unsafe {
+        create_control(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+            parent,
+            id,
         )
     }
 }
@@ -361,30 +383,6 @@ unsafe fn create_control(
     }
 }
 
-unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32); 7]) {
-    unsafe {
-        SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
-    }
-    while unsafe { SendMessageW(list, LVM_DELETECOLUMN, WPARAM(0), LPARAM(0)) }.0 != 0 {}
-    for (index, (name, width)) in columns.iter().enumerate() {
-        let mut text = wide(name);
-        let column = LVCOLUMNW {
-            mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: *width,
-            pszText: PWSTR(text.as_mut_ptr()),
-            ..Default::default()
-        };
-        unsafe {
-            SendMessageW(
-                list,
-                LVM_INSERTCOLUMNW,
-                WPARAM(index),
-                LPARAM((&column as *const LVCOLUMNW) as isize),
-            );
-        }
-    }
-}
-
 unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32) {
     match id {
         ID_NAV_OVERVIEW => unsafe { show_page(window, state, Page::Overview) },
@@ -394,47 +392,41 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32) {
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
         ID_REFRESH => unsafe { start_scan(window, state) },
         ID_ADMIN_RESCAN => unsafe { launch_elevated_copy(window) },
+        ID_APPLY_FILTER => unsafe { apply_filter(window, state) },
+        ID_CLEAR_FILTER => unsafe { clear_filter(window, state) },
         _ => {}
     }
 }
 
-/// 按需向浏览器虚拟列表提供当前可见单元格文本，避免一次创建数万行控件数据。
-unsafe fn handle_notify(state: &WindowState, lparam: LPARAM) {
-    if lparam.0 == 0 {
-        return;
+unsafe fn apply_filter(window: HWND, state: &mut WindowState) {
+    let query = unsafe { get_text(state.search) };
+    let from = unsafe { get_text(state.date_from) };
+    let to = unsafe { get_text(state.date_to) };
+    match HistoryFilter::parse(&query, &from, &to) {
+        Ok(filter) => {
+            state.filter = filter;
+            unsafe { show_page(window, state, state.page) };
+        }
+        Err(message) => {
+            let message = wide(&message);
+            let _ = unsafe {
+                MessageBoxW(
+                    window,
+                    PCWSTR(message.as_ptr()),
+                    w!("筛选条件有误"),
+                    MB_OK | MB_ICONWARNING,
+                )
+            };
+        }
     }
-    let header = unsafe { &*(lparam.0 as *const NMHDR) };
-    if header.hwndFrom != state.browser_list || header.code != LVN_GETDISPINFOW {
-        return;
-    }
-    let display = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
-    if display.item.iItem < 0 || display.item.iSubItem < 0 {
-        return;
-    }
-    let Some(visit) = state
-        .report
-        .as_ref()
-        .and_then(|report| report.browser.visits.get(display.item.iItem as usize))
-    else {
-        return;
-    };
-    let values = browser_row_values(visit);
-    let Some(value) = values.get(display.item.iSubItem as usize) else {
-        return;
-    };
-    unsafe { copy_to_list_buffer(&display.item, value) };
 }
 
-unsafe fn copy_to_list_buffer(item: &LVITEMW, value: &str) {
-    if item.pszText.0.is_null() || item.cchTextMax <= 0 {
-        return;
+unsafe fn clear_filter(window: HWND, state: &mut WindowState) {
+    for control in [state.search, state.date_from, state.date_to] {
+        let _ = unsafe { SetWindowTextW(control, PCWSTR::null()) };
     }
-    let buffer =
-        unsafe { std::slice::from_raw_parts_mut(item.pszText.0, item.cchTextMax as usize) };
-    let text = value.encode_utf16().collect::<Vec<_>>();
-    let length = text.len().min(buffer.len().saturating_sub(1));
-    buffer[..length].copy_from_slice(&text[..length]);
-    buffer[length] = 0;
+    state.filter = HistoryFilter::default();
+    unsafe { show_page(window, state, state.page) };
 }
 
 /// 后台读取 Windows 数据源，完成后只向窗口投递一个轻量通知消息。
@@ -460,97 +452,6 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     });
 }
 
-unsafe fn render_usb_report(state: &WindowState, report: &UsbScanReport) {
-    unsafe { set_list_columns(state.list, &USB_COLUMNS) };
-    for (row_index, device) in report.devices.iter().enumerate() {
-        let values = usb_row_values(device);
-        unsafe { insert_list_row(state.list, row_index, &values) };
-    }
-
-    let mut details = report
-        .sources
-        .iter()
-        .map(source_status_text)
-        .collect::<Vec<_>>();
-    if report.current_removable_drives.is_empty() {
-        details.push("当前可移动盘：未检测到".to_string());
-    } else {
-        let drives = report
-            .current_removable_drives
-            .iter()
-            .map(|(letter, label, file_system)| {
-                format!(
-                    "{} {} {}",
-                    letter,
-                    label.as_deref().unwrap_or(""),
-                    file_system.as_deref().unwrap_or("")
-                )
-                .trim()
-                .to_string()
-            })
-            .collect::<Vec<_>>()
-            .join("；");
-        details.push(format!("当前可移动盘：{drives}"));
-    }
-    let _ = set_text(state.details, &details.join("\r\n"));
-    let _ = set_text(state.status, &usb_scan_summary(report));
-}
-
-unsafe fn render_network_report(state: &WindowState, report: &NetworkScanReport) {
-    unsafe { set_list_columns(state.list, &NETWORK_COLUMNS) };
-    for (row_index, event) in report.events.iter().enumerate() {
-        let values = network_row_values(event);
-        unsafe { insert_list_row(state.list, row_index, &values) };
-    }
-    let details = report
-        .sources
-        .iter()
-        .map(source_status_text)
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    let _ = set_text(state.details, &details);
-    let _ = set_text(state.status, &network_scan_summary(report));
-}
-
-unsafe fn render_browser_report(state: &WindowState, report: &BrowserScanReport) {
-    unsafe {
-        SendMessageW(
-            state.browser_list,
-            LVM_SETITEMCOUNT,
-            WPARAM(report.visits.len()),
-            LPARAM(0),
-        );
-    }
-    let mut details = report
-        .sources
-        .iter()
-        .map(source_status_text)
-        .collect::<Vec<_>>();
-    details.push(String::new());
-    details.push(
-        "判读提示：该记录表示浏览器曾把地址写入历史；断网、加载失败或跳转中断时是否留痕取决于浏览器和失败阶段。"
-            .to_string(),
-    );
-    let _ = set_text(state.details, &details.join("\r\n"));
-    let _ = set_text(state.status, &browser_scan_summary(report));
-}
-
-unsafe fn render_source_details(state: &WindowState, report: &ScanReport) {
-    let mut lines = vec!["USB 数据源".to_string()];
-    lines.extend(report.usb.sources.iter().map(source_status_text));
-    lines.push(String::new());
-    lines.push("网络数据源".to_string());
-    lines.extend(report.network.sources.iter().map(source_status_text));
-    lines.push(String::new());
-    lines.push("浏览器数据源".to_string());
-    lines.extend(report.browser.sources.iter().map(source_status_text));
-    let _ = set_text(state.details, &lines.join("\r\n"));
-    let _ = set_text(
-        state.status,
-        "数据源彼此独立；“系统未提供”“无记录”和“读取失败”会分别显示。",
-    );
-}
-
 unsafe fn update_admin_button(state: &WindowState) {
     let Some(report) = state.report.as_ref() else {
         return;
@@ -570,37 +471,13 @@ unsafe fn update_admin_button(state: &WindowState) {
     };
 }
 
-unsafe fn insert_list_row(list: HWND, row_index: usize, values: &[String; 7]) {
-    for (column_index, value) in values.iter().enumerate() {
-        let mut text = wide(value);
-        let item = LVITEMW {
-            mask: LVIF_TEXT,
-            iItem: row_index as i32,
-            iSubItem: column_index as i32,
-            pszText: PWSTR(text.as_mut_ptr()),
-            ..Default::default()
-        };
-        unsafe {
-            SendMessageW(
-                list,
-                if column_index == 0 {
-                    LVM_INSERTITEMW
-                } else {
-                    LVM_SETITEMTEXTW
-                },
-                WPARAM(row_index),
-                LPARAM((&item as *const LVITEMW) as isize),
-            );
-        }
-    }
-}
-
 unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     state.page = page;
     let show_standard_list = matches!(page, Page::Usb | Page::Network);
     let show_browser_list = page == Page::Browser;
     let show_details = show_standard_list || show_browser_list || page == Page::Sources;
     let show_placeholder = !show_details;
+    let show_filters = matches!(page, Page::Usb | Page::Network | Page::Browser);
 
     let _ = unsafe {
         ShowWindow(
@@ -622,6 +499,18 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
         )
     };
     let _ = unsafe { ShowWindow(state.refresh, SW_SHOW) };
+    for control in [
+        state.search,
+        state.date_from,
+        state.date_to,
+        state.apply_filter,
+        state.clear_filter,
+        state.filter_labels[0],
+        state.filter_labels[1],
+        state.filter_labels[2],
+    ] {
+        let _ = unsafe { ShowWindow(control, if show_filters { SW_SHOW } else { SW_HIDE }) };
+    }
 
     match page {
         Page::Overview => {
@@ -685,6 +574,14 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     let _ = unsafe { MoveWindow(state.title, content_x, 20, content_width - 250, 32, true) };
     let _ = unsafe { MoveWindow(state.refresh, width - 135, 18, 115, 32, true) };
     let _ = unsafe { MoveWindow(state.admin_rescan, width - 265, 18, 120, 32, true) };
+    let _ = unsafe { MoveWindow(state.filter_labels[0], content_x, 63, 42, 24, true) };
+    let _ = unsafe { MoveWindow(state.search, content_x + 43, 58, 190, 28, true) };
+    let _ = unsafe { MoveWindow(state.filter_labels[1], content_x + 243, 63, 42, 24, true) };
+    let _ = unsafe { MoveWindow(state.date_from, content_x + 286, 58, 100, 28, true) };
+    let _ = unsafe { MoveWindow(state.filter_labels[2], content_x + 396, 63, 42, 24, true) };
+    let _ = unsafe { MoveWindow(state.date_to, content_x + 439, 58, 100, 28, true) };
+    let _ = unsafe { MoveWindow(state.apply_filter, content_x + 549, 58, 65, 28, true) };
+    let _ = unsafe { MoveWindow(state.clear_filter, content_x + 622, 58, 65, 28, true) };
     let _ = unsafe {
         MoveWindow(
             state.status,
@@ -697,20 +594,20 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     };
 
     if matches!(state.page, Page::Usb | Page::Network | Page::Browser) {
-        let list_height = (height - 255).max(170);
+        let list_height = (height - 290).max(140);
         let active_list = if state.page == Page::Browser {
             state.browser_list
         } else {
             state.list
         };
-        let _ = unsafe { MoveWindow(active_list, content_x, 65, content_width, list_height, true) };
+        let _ = unsafe { MoveWindow(active_list, content_x, 98, content_width, list_height, true) };
         let _ = unsafe {
             MoveWindow(
                 state.details,
                 content_x,
-                75 + list_height,
+                108 + list_height,
                 content_width,
-                height - list_height - 120,
+                height - list_height - 153,
                 true,
             )
         };
@@ -788,6 +685,24 @@ unsafe fn store_window_state(window: HWND, state: *mut WindowState) {
 #[cfg(target_pointer_width = "32")]
 unsafe fn store_window_state(window: HWND, state: *mut WindowState) {
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, state as i32) };
+}
+
+unsafe fn get_text(control: HWND) -> String {
+    let length = unsafe { SendMessageW(control, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)) }.0;
+    if length <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; length as usize + 1];
+    let copied = unsafe {
+        SendMessageW(
+            control,
+            WM_GETTEXT,
+            WPARAM(buffer.len()),
+            LPARAM(buffer.as_mut_ptr() as isize),
+        )
+    }
+    .0;
+    String::from_utf16_lossy(&buffer[..copied.max(0) as usize])
 }
 
 fn set_text(control: HWND, value: &str) -> Result<()> {
