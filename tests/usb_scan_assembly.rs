@@ -6,11 +6,21 @@ use chrono::{TimeZone, Utc};
 use usb_device_history::ScanReport;
 use usb_device_history::app::{ScanMessage, SourceState, SourceStatus, scan_message_from_result};
 use usb_device_history::usb::model::{EvidenceAction, UsbEvidenceRecord};
+use usb_device_history::usb::shell_links::recent_directories;
+use usb_device_history::usb::user_artifacts::UserProfile;
 use usb_device_history::usb::{USB_SCAN_STAGES, assemble_evidence, setupapi_install_times};
 
 fn identified(source: &'static str, serial: &str) -> UsbEvidenceRecord {
     UsbEvidenceRecord::new(EvidenceAction::Seen, None, source, source)
         .with_device_instance(format!(r"USB\VID_0781&PID_5591\{serial}"))
+}
+
+fn user(name: &str, sid: &str, path: &str) -> UserProfile {
+    UserProfile {
+        sid: sid.to_string(),
+        name: name.to_string(),
+        profile_path: path.into(),
+    }
 }
 
 #[test]
@@ -32,6 +42,51 @@ fn failed_collector_keeps_its_records_and_other_sources() {
     assert_eq!(sources.len(), 2);
     assert_eq!(sources[0].name, "USB 注册表");
     assert_eq!(sources[1].state, SourceState::Failed);
+}
+
+#[test]
+fn permission_scope_and_one_denied_user_remain_isolated_during_assembly() {
+    let current = user("Alice", "S-1-5-21-100", r"C:\Users\Alice");
+    let discovered = vec![
+        user("Carol", "S-1-5-21-300", r"C:\Users\Carol"),
+        user("Bob", "S-1-5-21-200", r"C:\Users\Bob"),
+    ];
+
+    let ordinary = recent_directories(false, current.clone(), discovered.clone());
+    let all_users = recent_directories(true, current, discovered);
+    assert_eq!(ordinary.len(), 1);
+    assert!(ordinary[0].1.starts_with(r"C:\Users\Alice"));
+    assert_eq!(all_users.len(), 3);
+    assert!(
+        all_users
+            .iter()
+            .any(|(_, path)| path.starts_with(r"C:\Users\Bob"))
+    );
+    assert!(
+        all_users
+            .iter()
+            .any(|(_, path)| path.starts_with(r"C:\Users\Carol"))
+    );
+
+    let (deep, sources) = assemble_evidence(vec![
+        (
+            SourceStatus::new("Alice MountPoints2", SourceState::Available),
+            vec![identified("Alice MountPoints2", "SERIAL-A")],
+        ),
+        (
+            SourceStatus::new("Bob MountPoints2", SourceState::AccessDenied),
+            Vec::new(),
+        ),
+        (
+            SourceStatus::new("USB 事件日志", SourceState::Available),
+            vec![identified("USB 事件日志", "SERIAL-B")],
+        ),
+    ]);
+
+    assert_eq!(deep.evidence.len(), 2);
+    assert_eq!(sources.len(), 3);
+    assert_eq!(sources[1].state, SourceState::AccessDenied);
+    assert_eq!(sources[2].state, SourceState::Available);
 }
 
 #[test]

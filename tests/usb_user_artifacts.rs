@@ -310,6 +310,34 @@ fn profile_selection_keeps_current_first_and_deduplicates_deterministically() {
 }
 
 #[test]
+fn all_user_selection_adds_a_missing_current_profile_and_sorts_other_sids() {
+    let current = user("Current", "S-1-5-21-250", r"C:\Users\Current");
+    let discovered = vec![
+        user("Carol", "S-1-5-21-300", r"C:\Users\Carol"),
+        user("Bob duplicate", "s-1-5-21-200", r"D:\Profiles\Bob"),
+        user("Bob", "S-1-5-21-200", r"C:\Users\Bob"),
+    ];
+
+    let selected = select_user_profiles(true, current.clone(), discovered);
+
+    assert_eq!(selected[0], current);
+    assert_eq!(
+        selected
+            .iter()
+            .map(|profile| profile.sid.to_ascii_uppercase())
+            .collect::<Vec<_>>(),
+        vec!["S-1-5-21-250", "S-1-5-21-200", "S-1-5-21-300"]
+    );
+    assert_eq!(
+        selected
+            .iter()
+            .filter(|profile| profile.sid.eq_ignore_ascii_case("S-1-5-21-200"))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn profile_selection_deduplicates_unicode_paths_with_windows_case_rules() {
     let current = user("Älice", "", r"C:\Users\ÄLICE");
     let discovered = vec![
