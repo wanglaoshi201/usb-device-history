@@ -171,22 +171,43 @@ pub fn usb_unmatched_details(evidence: &UsbEvidenceRecord, event: &UsbTimelineEv
 
 /// 生成单个数据源的用户可理解状态；底层错误保留在括号中便于排查。
 pub fn source_status_text(status: &SourceStatus) -> String {
+    let detail = status.detail.as_deref().unwrap_or("");
     let state = match status.state {
         SourceState::Available => "可用",
         SourceState::Empty => "未发现记录",
         SourceState::Unavailable => "系统未提供",
+        SourceState::AccessDenied
+            if detail.contains("部分节点失败")
+                && detail_count(detail, "已保留 ").is_some_and(|count| count > 0) =>
+        {
+            "部分节点权限不足"
+        }
         SourceState::AccessDenied => "权限不足",
         SourceState::Corrupt => "内容损坏",
         SourceState::ClearedOrRotated => "可能已清理或轮转",
         SourceState::Truncated => "达到读取上限",
+        SourceState::Failed
+            if detail_count(detail, "保留：").is_some_and(|count| count > 0)
+                && detail_count(detail, "拒绝：").is_some_and(|count| count > 0) =>
+        {
+            "部分记录解析失败"
+        }
         SourceState::Failed => "读取失败",
     };
-    match status.detail.as_deref() {
-        Some(detail) if !detail.trim().is_empty() => {
-            format!("{}：{}（{}）", status.name, state, detail)
-        }
-        _ => format!("{}：{}", status.name, state),
+    if detail.trim().is_empty() {
+        format!("{}：{}", status.name, state)
+    } else {
+        format!("{}：{}（{}）", status.name, state, detail)
     }
+}
+
+/// 读取详情标记后的连续 ASCII 数字；缺失、空值或溢出时不返回计数。
+fn detail_count(detail: &str, marker: &str) -> Option<usize> {
+    let value = detail.split_once(marker)?.1.trim_start();
+    let end = value
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(value.len());
+    value[..end].parse().ok()
 }
 
 /// 生成 USB 页底部扫描摘要。

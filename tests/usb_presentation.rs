@@ -51,6 +51,85 @@ fn explains_partial_sources_without_hiding_the_error() {
 }
 
 #[test]
+fn distinguishes_partially_read_registry_nodes_from_total_permission_denial() {
+    let status = SourceStatus {
+        name: "USB DeviceClasses",
+        state: SourceState::AccessDenied,
+        detail: Some(
+            "检查 7305 个候选，已保留 248 条；部分节点失败（277 处：读取失败 0，权限不足 277）"
+                .to_string(),
+        ),
+    };
+
+    assert!(source_status_text(&status).starts_with("USB DeviceClasses：部分节点权限不足"));
+}
+
+#[test]
+fn distinguishes_partially_parsed_events_from_total_read_failure() {
+    let status = SourceStatus {
+        name: "Kernel-PnP Configuration 400 USB 事件",
+        state: SourceState::Failed,
+        detail: Some("候选：360；保留：108；拒绝：32；截断：否；错误：数据无效".to_string()),
+    };
+
+    assert!(
+        source_status_text(&status)
+            .starts_with("Kernel-PnP Configuration 400 USB 事件：部分记录解析失败")
+    );
+}
+
+#[test]
+fn keeps_total_event_channel_failure_as_read_failure() {
+    let status = SourceStatus {
+        name: "USB 事件日志",
+        state: SourceState::Failed,
+        detail: Some("通道无法打开".to_string()),
+    };
+
+    assert_eq!(
+        source_status_text(&status),
+        "USB 事件日志：读取失败（通道无法打开）"
+    );
+}
+
+#[test]
+fn zero_retained_registry_records_are_not_partial_success() {
+    let status = SourceStatus {
+        name: "USB DeviceClasses",
+        state: SourceState::AccessDenied,
+        detail: Some("已保留 0 条；部分节点失败（权限不足 277）".to_string()),
+    };
+
+    assert!(source_status_text(&status).starts_with("USB DeviceClasses：权限不足"));
+}
+
+#[test]
+fn zero_retained_events_are_not_partial_success() {
+    let status = SourceStatus {
+        name: "Kernel-PnP Configuration 400 USB 事件",
+        state: SourceState::Failed,
+        detail: Some("保留：0；拒绝：32".to_string()),
+    };
+
+    assert!(
+        source_status_text(&status).starts_with("Kernel-PnP Configuration 400 USB 事件：读取失败")
+    );
+}
+
+#[test]
+fn zero_rejected_events_are_not_partial_failure() {
+    let status = SourceStatus {
+        name: "Kernel-PnP Configuration 400 USB 事件",
+        state: SourceState::Failed,
+        detail: Some("保留：108；拒绝：0".to_string()),
+    };
+
+    assert!(
+        source_status_text(&status).starts_with("Kernel-PnP Configuration 400 USB 事件：读取失败")
+    );
+}
+
+#[test]
 fn summarizes_scan_counts_and_partial_state() {
     let report = UsbScanReport {
         scanned_at: chrono::Local::now(),
