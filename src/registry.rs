@@ -490,9 +490,10 @@ fn identity_to_evidence(
     evidence.vid = vid;
     evidence.pid = pid;
     evidence.serial = extract_serial_from_identity(identity);
-    evidence.device_instance = Some(identity.to_string());
     if identity.to_ascii_uppercase().contains("USBSTOR") {
         evidence.storage_id = Some(identity.to_string());
+    } else {
+        evidence.device_instance = Some(identity.to_string());
     }
     evidence
         .raw_fields
@@ -529,7 +530,8 @@ fn error_status(name: &'static str, path: &str, error: &io::Error) -> SourceStat
 #[cfg(test)]
 mod tests {
     use super::{
-        BranchScan, device_to_evidence_for_branch, extract_serial_from_identity, take_limited,
+        BranchScan, device_to_evidence_for_branch, extract_serial_from_identity,
+        identity_to_evidence, take_limited,
     };
     use crate::app::SourceState;
     use crate::device::UsbDevice;
@@ -556,6 +558,19 @@ mod tests {
         );
         assert_eq!(evidence.device_instance, None);
         assert_eq!(evidence.storage_id, None);
+    }
+
+    #[test]
+    fn classifies_usbstor_and_usb_registry_identities_exclusively() {
+        let storage_identity = r"USBSTOR\Disk&Ven_SanDisk&Prod_Ultra&Rev_1.00\SERIAL-A";
+        let storage = identity_to_evidence(storage_identity, "测试", r"HKLM\SYSTEM\Test", None);
+        assert_eq!(storage.device_instance, None);
+        assert_eq!(storage.storage_id.as_deref(), Some(storage_identity));
+
+        let usb_identity = r"USB\VID_0781&PID_5591\SERIAL-A";
+        let usb = identity_to_evidence(usb_identity, "测试", r"HKLM\SYSTEM\Test", None);
+        assert_eq!(usb.device_instance.as_deref(), Some(usb_identity));
+        assert_eq!(usb.storage_id, None);
     }
 
     #[test]
