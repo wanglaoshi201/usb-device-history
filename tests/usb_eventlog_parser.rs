@@ -205,6 +205,20 @@ fn rejects_conflicting_structured_usb_identity_fields() {
         parse_usb_event_xml("System", xml).unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
+
+    let mixed_usb_and_pci = r#"
+        <Event><System><TimeCreated SystemTime='2026-07-25T01:02:03Z'/></System>
+        <EventData>
+          <Data Name='DeviceInstanceId'>USB\VID_1234&amp;PID_5678\SERIAL-A</Data>
+          <Data Name='DeviceId'>PCI\VEN_8086&amp;DEV_1234</Data>
+        </EventData></Event>
+    "#;
+    assert_eq!(
+        parse_usb_event_xml("System", mixed_usb_and_pci)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
 }
 
 #[test]

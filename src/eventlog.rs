@@ -123,13 +123,7 @@ pub fn get_install_timestamps() -> io::Result<InstallTimestampReport> {
 }
 
 fn legacy_report_from_scan(report: UsbEventScanReport) -> io::Result<InstallTimestampReport> {
-    let mut timestamps = HashMap::new();
-    for record in &report.evidence {
-        let key = legacy_key(record);
-        if let (Some(key), Some(time)) = (key, record.time) {
-            timestamps.entry(key).or_insert(time);
-        }
-    }
+    let timestamps = legacy_timestamps_from_evidence(&report.evidence);
     let unavailable = |status: &SourceStatus| {
         matches!(
             status.state,
@@ -160,6 +154,40 @@ fn legacy_report_from_scan(report: UsbEventScanReport) -> io::Result<InstallTime
         timestamps,
         truncated: report.truncated,
     })
+}
+
+/// 旧接口只把 2003 与 400 当安装时间，并保持 DriverFrameworks 优先语义。
+fn legacy_timestamps_from_evidence(
+    evidence: &[UsbEvidenceRecord],
+) -> HashMap<String, DateTime<Utc>> {
+    let mut driver: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut configuration: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for record in evidence {
+        let event_id = record
+            .raw_fields
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("EventID"))
+            .map(|(_, value)| value.trim());
+        let target = if record.source_locator.eq_ignore_ascii_case(DRIVER_CHANNEL)
+            && event_id == Some("2003")
+        {
+            &mut driver
+        } else if record.source_locator.eq_ignore_ascii_case(CONFIG_CHANNEL)
+            && event_id == Some("400")
+        {
+            &mut configuration
+        } else {
+            continue;
+        };
+        if let (Some(key), Some(time)) = (legacy_key(record), record.time) {
+            target
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).max(time))
+                .or_insert(time);
+        }
+    }
+    configuration.extend(driver);
+    configuration
 }
 
 fn legacy_key(record: &UsbEvidenceRecord) -> Option<String> {
@@ -322,9 +350,6 @@ pub fn parse_usb_event_xml(channel: &str, xml: &str) -> io::Result<Option<UsbEvi
     let mut identity = None;
     let mut normalized_identity: Option<String> = None;
     for &value in &identity_values {
-        if !is_structured_usb_identity(value) {
-            continue;
-        }
         let normalized = value.to_ascii_uppercase();
         if normalized_identity
             .as_ref()
@@ -336,16 +361,16 @@ pub fn parse_usb_event_xml(channel: &str, xml: &str) -> io::Result<Option<UsbEvi
         identity.get_or_insert(value);
     }
 
+    let raw_identity = identity;
+    let identity = raw_identity.filter(|value| is_structured_usb_identity(value));
     if identity.is_none() {
-        let usb_hint = if identity_values.is_empty() {
+        let usb_hint = if let Some(value) = raw_identity {
+            contains_usb_marker(value)
+        } else {
             requires_usb_identity(channel, provider.as_deref(), event_id.as_deref())
                 || data
                     .iter()
                     .any(|(_, value)| contains_structured_usb_marker(value))
-        } else {
-            identity_values
-                .iter()
-                .any(|value| contains_usb_marker(value))
         };
         return if usb_hint {
             Err(invalid_data("USB 事件缺少可识别的设备实例"))
@@ -626,11 +651,13 @@ fn xml_unescape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CHANNEL_QUERIES, ChannelEvidenceReport, UsbEventScanReport, apply_batch_limit,
-        legacy_report_from_scan,
+        CHANNEL_QUERIES, CONFIG_CHANNEL, ChannelEvidenceReport, DRIVER_CHANNEL, SYSTEM_CHANNEL,
+        UsbEventScanReport, apply_batch_limit, legacy_report_from_scan,
+        legacy_timestamps_from_evidence,
     };
     use crate::app::{SourceState, SourceStatus};
     use crate::usb::model::{EvidenceAction, UsbEvidenceRecord};
+    use chrono::{TimeZone, Utc};
     use std::io;
 
     #[test]
@@ -722,5 +749,59 @@ mod tests {
         })
         .unwrap();
         assert!(legacy.truncated);
+    }
+
+    #[test]
+    fn legacy_timestamps_keep_latest_supported_event_with_driver_priority() {
+        fn evidence(
+            channel: &str,
+            event_id: &str,
+            hour: u32,
+            device_instance: &str,
+        ) -> UsbEvidenceRecord {
+            let mut record = UsbEvidenceRecord::new(
+                EvidenceAction::Seen,
+                Some(Utc.with_ymd_and_hms(2026, 7, 25, hour, 0, 0).unwrap()),
+                "测试",
+                channel,
+            )
+            .with_device_instance(device_instance);
+            record
+                .raw_fields
+                .push(("EventID".to_string(), event_id.to_string()));
+            record
+        }
+
+        let timestamps = legacy_timestamps_from_evidence(&[
+            evidence(DRIVER_CHANNEL, "2003", 1, r"USB\VID_1000&PID_0001\DRIVER"),
+            evidence(DRIVER_CHANNEL, "2003", 3, r"USB\VID_1000&PID_0001\DRIVER"),
+            evidence(CONFIG_CHANNEL, "400", 2, r"USB\VID_2000&PID_0002\CONFIG"),
+            evidence(CONFIG_CHANNEL, "400", 4, r"USB\VID_2000&PID_0002\CONFIG"),
+            evidence(CONFIG_CHANNEL, "400", 9, r"USB\VID_3000&PID_0003\BOTH"),
+            evidence(DRIVER_CHANNEL, "2003", 2, r"USB\VID_3000&PID_0003\BOTH"),
+            evidence(SYSTEM_CHANNEL, "219", 10, r"USB\VID_4000&PID_0004\SEEN"),
+            evidence(
+                SYSTEM_CHANNEL,
+                "2003",
+                10,
+                r"USB\VID_5000&PID_0005\WRONG-CHANNEL",
+            ),
+        ]);
+
+        assert_eq!(timestamps.len(), 3);
+        assert_eq!(
+            timestamps[r"VID_1000&PID_0001\DRIVER"],
+            Utc.with_ymd_and_hms(2026, 7, 25, 3, 0, 0).unwrap()
+        );
+        assert_eq!(
+            timestamps[r"VID_2000&PID_0002\CONFIG"],
+            Utc.with_ymd_and_hms(2026, 7, 25, 4, 0, 0).unwrap()
+        );
+        assert_eq!(
+            timestamps[r"VID_3000&PID_0003\BOTH"],
+            Utc.with_ymd_and_hms(2026, 7, 25, 2, 0, 0).unwrap()
+        );
+        assert!(!timestamps.contains_key(r"VID_4000&PID_0004\SEEN"));
+        assert!(!timestamps.contains_key(r"VID_5000&PID_0005\WRONG-CHANNEL"));
     }
 }
