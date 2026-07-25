@@ -22,6 +22,9 @@ use crate::presentation::{
 use crate::{ScanReport, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
 mod tables;
+// 主题资源先保持独立，控件只在窗口初始化后借用其中的 GDI 句柄。
+#[allow(dead_code)]
+mod theme;
 mod usb;
 use tables::{
     BROWSER_COLUMNS, handle_notify, render_browser_report, render_network_report,
