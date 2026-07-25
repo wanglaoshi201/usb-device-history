@@ -127,9 +127,9 @@ pub enum ConnectionState {
 /// 归并后的物理 USB 设备档案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbDeviceProfile {
-    pub id: u64,
+    pub id: usize,
     pub display_name: String,
-    pub category: String,
+    pub category: Option<String>,
     pub vendor_name: Option<String>,
     pub vid: Option<String>,
     pub pid: Option<String>,
@@ -148,8 +148,8 @@ pub struct UsbDeviceProfile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsbTimelineEvent {
     pub evidence_id: u64,
-    pub profile_id: u64,
-    pub confidence: AssociationConfidence,
+    pub profile_id: Option<usize>,
+    pub confidence: Option<AssociationConfidence>,
     pub association_reason: String,
     pub conflict: Option<String>,
     pub paired_evidence_id: Option<u64>,
