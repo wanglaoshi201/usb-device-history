@@ -45,10 +45,6 @@ fn collect_setupapi_evidence_from_dir_with_limit(
     let mut sources = Vec::new();
 
     for path in discover_setupapi_paths(directory) {
-        if evidence.len() >= limit {
-            break;
-        }
-
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) => {
@@ -57,7 +53,7 @@ fn collect_setupapi_evidence_from_dir_with_limit(
             }
         };
         let source_locator = path.to_string_lossy().into_owned();
-        let remaining = limit - evidence.len();
+        let remaining = limit.saturating_sub(evidence.len());
         match parse_setupapi_evidence_reader_limited(
             BufReader::new(file),
             &source_locator,
@@ -156,11 +152,6 @@ fn parse_setupapi_evidence_reader_limited(
     let mut line = String::new();
 
     loop {
-        // 在读取下一行前检查上限，确保恶意或异常超大日志不会被完整读入后再截断。
-        if evidence.len() >= limit {
-            return Ok((evidence, true));
-        }
-
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             return Ok((evidence, false));
@@ -168,9 +159,12 @@ fn parse_setupapi_evidence_reader_limited(
         let line = line.trim();
         let normalized = line.to_ascii_uppercase();
 
-        if normalized.starts_with(">>>") && normalized.contains("DEVICE INSTALL") {
-            // 任何新的安装段都会替换旧状态；非 USB 段不能沿用上一个 USB 实例虚构记录。
-            current_device = extract_device_instance(line);
+        if normalized.starts_with(">>>") && line.contains('[') && line.contains(']') {
+            // 任意新的方括号 section 都先终止旧设备上下文，防止后续普通段的时间串到前一个 USB。
+            current_device = None;
+            if normalized.contains("DEVICE INSTALL") {
+                current_device = extract_device_instance(line);
+            }
             continue;
         }
 
@@ -201,6 +195,10 @@ fn parse_setupapi_evidence_reader_limited(
         record.serial = Some(serial);
         if is_usbstor {
             record.storage_id = Some(device_instance);
+        }
+        // 只多识别第 limit+1 条有效记录作为 lookahead；发现后立即停止且不保留该条。
+        if evidence.len() == limit {
+            return Ok((evidence, true));
         }
         evidence.push(record);
     }
@@ -292,7 +290,23 @@ mod tests {
     }
 
     #[test]
-    fn collector_stops_at_the_shared_record_limit() {
+    fn limited_parser_distinguishes_exact_limit_from_over_limit() {
+        let exact = include_str!("../tests/fixtures/setupapi-usbstor.log");
+        let over = include_str!("../tests/fixtures/setupapi-multiple.log");
+
+        let (exact_evidence, exact_truncated) =
+            parse_setupapi_evidence_reader_limited(exact.as_bytes(), "exact.log", 1).unwrap();
+        let (over_evidence, over_truncated) =
+            parse_setupapi_evidence_reader_limited(over.as_bytes(), "over.log", 1).unwrap();
+
+        assert_eq!(exact_evidence.len(), 1);
+        assert!(!exact_truncated);
+        assert_eq!(over_evidence.len(), 1);
+        assert!(over_truncated);
+    }
+
+    #[test]
+    fn collector_detects_an_extra_record_in_a_later_file() {
         let directory = TestDirectory::new();
         let input = include_str!("../tests/fixtures/setupapi-usbstor.log");
         std::fs::write(directory.0.join("setupapi.dev.log"), input).unwrap();
@@ -301,7 +315,8 @@ mod tests {
         let report = collect_setupapi_evidence_from_dir_with_limit(&directory.0, 1);
 
         assert_eq!(report.evidence.len(), 1);
-        assert_eq!(report.sources.len(), 1);
-        assert_eq!(report.sources[0].state, crate::app::SourceState::Truncated);
+        assert_eq!(report.sources.len(), 2);
+        assert_eq!(report.sources[0].state, crate::app::SourceState::Available);
+        assert_eq!(report.sources[1].state, crate::app::SourceState::Truncated);
     }
 }

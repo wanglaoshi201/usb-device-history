@@ -141,6 +141,18 @@ fn ignores_non_usb_and_invalid_install_sections() {
 }
 
 #[test]
+fn does_not_carry_a_usb_instance_across_another_section_header() {
+    let input = "\
+>>>  [Device Install (Hardware initiated) - USB\\VID_0781&PID_5591\\SERIAL-A]\n\
+>>>  [Driver Install (Add Service) - disk.inf]\n\
+>>>  Section start 2026/03/03 11:22:33.000\n";
+
+    let evidence = parse_setupapi_evidence_reader(Cursor::new(input), "fixture.log").unwrap();
+
+    assert!(evidence.is_empty());
+}
+
+#[test]
 fn missing_main_log_does_not_discard_rotated_log_evidence() {
     let directory = TempDirectory::new("missing-main");
     std::fs::write(
@@ -164,6 +176,36 @@ fn missing_main_log_does_not_discard_rotated_log_evidence() {
         report.evidence[0]
             .source_locator
             .ends_with("setupapi.dev.log.1")
+    );
+}
+
+#[test]
+fn invalid_utf8_in_one_log_does_not_discard_another_logs_evidence() {
+    let directory = TempDirectory::new("invalid-utf8");
+    std::fs::write(directory.0.join("setupapi.dev.log"), [0xff, 0xfe, 0xfd]).unwrap();
+    std::fs::write(
+        directory.0.join("setupapi.dev.log.1"),
+        include_str!("fixtures/setupapi-usbstor.log"),
+    )
+    .unwrap();
+
+    let report = collect_setupapi_evidence_from_dir(&directory.0);
+
+    assert_eq!(report.evidence.len(), 1);
+    assert_eq!(report.sources.len(), 2);
+    assert_eq!(
+        report.sources[0].state,
+        usb_device_history::app::SourceState::Failed
+    );
+    assert!(
+        report.sources[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("setupapi.dev.log"))
+    );
+    assert_eq!(
+        report.sources[1].state,
+        usb_device_history::app::SourceState::Available
     );
 }
 
