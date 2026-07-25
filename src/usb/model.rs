@@ -49,6 +49,9 @@ impl AssociationConfidence {
 /// 单条来源证据，保留原始时间文本以便复核解析结果。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UsbEvidenceRecord {
+    /// 扫描内证据编号；`0` 表示尚未由关联器分配，不能作为关系键。
+    ///
+    /// 关联器输出前必须将其改为从 `1` 开始的唯一值，供档案和时间线关联。
     pub id: u64,
     pub action: EvidenceAction,
     pub original_time: Option<String>,
@@ -72,7 +75,9 @@ pub struct UsbEvidenceRecord {
 }
 
 impl UsbEvidenceRecord {
-    /// 新建一条证据；采集器随后按来源补充可取得的设备标识。
+    /// 新建一条未编号证据；关联器必须在输出前把 `id` 设为从 `1` 开始的唯一值。
+    ///
+    /// 采集器随后按来源补充可取得的设备标识。
     pub fn new(
         action: EvidenceAction,
         time: Option<DateTime<Utc>>,

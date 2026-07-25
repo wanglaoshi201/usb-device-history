@@ -1,6 +1,7 @@
 use chrono::{TimeZone, Utc};
 use usb_device_history::usb::model::{
-    AssociationConfidence, EvidenceAction, UsbDeviceProfile, UsbEvidenceRecord, UsbTimelineEvent,
+    AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbDeviceProfile,
+    UsbEvidenceRecord, UsbTimelineEvent,
 };
 
 #[test]
@@ -16,7 +17,10 @@ fn evidence_preserves_action_source_and_original_time() {
     .with_original_time("2026/07/25 09:02:03");
 
     assert_eq!(evidence.time, Some(time));
-    assert_eq!(evidence.original_time.as_deref(), Some("2026/07/25 09:02:03"));
+    assert_eq!(
+        evidence.original_time.as_deref(),
+        Some("2026/07/25 09:02:03")
+    );
     assert_eq!(evidence.action, EvidenceAction::Installed);
     assert_eq!(
         evidence.device_instance.as_deref(),
@@ -29,10 +33,55 @@ fn evidence_preserves_action_source_and_original_time() {
 
 #[test]
 fn profile_and_timeline_use_optional_association_types() {
-    let profile_id: fn(&UsbDeviceProfile) -> usize = |profile| profile.id;
-    let category: fn(&UsbDeviceProfile) -> Option<String> = |profile| profile.category.clone();
-    let timeline_profile_id: fn(&UsbTimelineEvent) -> Option<usize> = |event| event.profile_id;
-    let confidence: fn(&UsbTimelineEvent) -> Option<AssociationConfidence> = |event| event.confidence;
+    let mut evidence = UsbEvidenceRecord::new(EvidenceAction::Connected, None, "事件日志", "42");
+    assert_eq!(evidence.id, 0);
+    evidence.id = 1;
 
-    let _ = (profile_id, category, timeline_profile_id, confidence);
+    let profile = UsbDeviceProfile {
+        id: 7,
+        display_name: "测试 U 盘".to_string(),
+        category: Some("可移动存储".to_string()),
+        vendor_name: None,
+        vid: Some("0781".to_string()),
+        pid: Some("5591".to_string()),
+        serial: Some("SERIAL-A".to_string()),
+        device_instances: Vec::new(),
+        container_ids: Vec::new(),
+        first_seen: None,
+        last_seen: None,
+        state: ConnectionState::Connected,
+        highest_confidence: AssociationConfidence::Confirmed,
+        evidence_ids: vec![evidence.id],
+        conflict: None,
+    };
+    let timeline = UsbTimelineEvent {
+        evidence_id: evidence.id,
+        profile_id: Some(profile.id),
+        confidence: Some(AssociationConfidence::Confirmed),
+        association_reason: "设备实例精确匹配".to_string(),
+        conflict: None,
+        paired_evidence_id: None,
+        duration_seconds: None,
+    };
+    let report = UsbDeepReport {
+        evidence: vec![evidence],
+        profiles: vec![profile],
+        timeline: vec![timeline],
+        unmatched_evidence_ids: Vec::new(),
+    };
+
+    assert_eq!(report.profiles[0].id, 7usize);
+    assert_eq!(report.profiles[0].category.as_deref(), Some("可移动存储"));
+    assert_eq!(report.profiles[0].evidence_ids, vec![report.evidence[0].id]);
+    assert_eq!(report.timeline[0].evidence_id, report.evidence[0].id);
+    assert_eq!(report.timeline[0].profile_id, Some(report.profiles[0].id));
+    assert_eq!(
+        report.timeline[0].confidence,
+        Some(AssociationConfidence::Confirmed)
+    );
+    let empty_report = UsbDeepReport::default();
+    assert!(empty_report.evidence.is_empty());
+    assert!(empty_report.profiles.is_empty());
+    assert!(empty_report.timeline.is_empty());
+    assert!(empty_report.unmatched_evidence_ids.is_empty());
 }
