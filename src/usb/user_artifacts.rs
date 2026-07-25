@@ -175,7 +175,7 @@ pub fn append_user_result(
     }
 }
 
-/// 选择要扫描的用户：当前用户固定第一，其他用户按 SID、路径排序并去重。
+/// 选择要扫描的用户：当前用户优先参与去重，最终按 SID、路径稳定排序。
 pub fn select_user_profiles(
     include_all_users: bool,
     mut current: UserProfile,
@@ -224,6 +224,12 @@ pub fn select_user_profiles(
         seen_paths.push(path);
         selected.push(profile);
     }
+    selected.sort_by(|left, right| {
+        left.sid
+            .to_ascii_uppercase()
+            .cmp(&right.sid.to_ascii_uppercase())
+            .then_with(|| compare_windows_paths(&left.profile_path, &right.profile_path))
+    });
     selected
 }
 
@@ -271,6 +277,7 @@ pub fn ntuser_dat_path(user: &UserProfile) -> PathBuf {
 /// 读取当前用户；可选顺序读取其他用户现有 NTUSER.DAT 应用配置单元。
 pub fn collect_user_mount_evidence(include_all_users: bool) -> UserArtifactScanReport {
     let current = current_user_profile();
+    let current_path = current.profile_path.clone();
     let discovery = match discover_profiles_if_requested(include_all_users, discover_user_profiles)
     {
         Ok(discovery) => discovery,
@@ -287,11 +294,14 @@ pub fn collect_user_mount_evidence(include_all_users: bool) -> UserArtifactScanR
             return report;
         }
     };
-    let users = select_user_profiles(include_all_users, current, discovery.profiles);
+    let mut users = select_user_profiles(include_all_users, current, discovery.profiles);
     let mut report = UserArtifactScanReport::default();
 
-    if let Some(current) = users.first() {
-        append_current_user(current, &mut report);
+    if let Some(index) = users.iter().position(|profile| {
+        compare_windows_paths(&profile.profile_path, &current_path) == Ordering::Equal
+    }) {
+        let current = users.remove(index);
+        append_current_user(&current, &mut report);
     }
     for failure in discovery.failures {
         report.sources.push(status_for_scan(
@@ -302,7 +312,7 @@ pub fn collect_user_mount_evidence(include_all_users: bool) -> UserArtifactScanR
             std::slice::from_ref(&failure.error),
         ));
     }
-    for user in users.iter().skip(1) {
+    for user in &users {
         append_loaded_user(user, &mut report);
     }
     report

@@ -287,8 +287,8 @@ fn missing_ntuser_is_unavailable_and_unknown_sid_is_explicit() {
 }
 
 #[test]
-fn profile_selection_keeps_current_first_and_deduplicates_deterministically() {
-    let current = user("Alice", "S-1-5-21-100", r"C:\Users\Alice");
+fn profile_selection_sorts_all_sids_and_deduplicates_deterministically() {
+    let current = user("Alice", "S-1-5-21-250", r"C:\Users\Alice");
     let discovered = vec![
         user("Carol", "S-1-5-21-300", r"C:\Users\Carol"),
         user("Alice duplicate", "", r"c:\users\alice\\"),
@@ -305,7 +305,7 @@ fn profile_selection_keeps_current_first_and_deduplicates_deterministically() {
             .into_iter()
             .map(|profile| profile.name)
             .collect::<Vec<_>>(),
-        vec!["Alice", "Bob", "Carol"]
+        vec!["Bob", "Alice", "Carol"]
     );
 }
 
@@ -320,13 +320,13 @@ fn all_user_selection_adds_a_missing_current_profile_and_sorts_other_sids() {
 
     let selected = select_user_profiles(true, current.clone(), discovered);
 
-    assert_eq!(selected[0], current);
+    assert_eq!(selected[1], current);
     assert_eq!(
         selected
             .iter()
             .map(|profile| profile.sid.to_ascii_uppercase())
             .collect::<Vec<_>>(),
-        vec!["S-1-5-21-250", "S-1-5-21-200", "S-1-5-21-300"]
+        vec!["S-1-5-21-200", "S-1-5-21-250", "S-1-5-21-300"]
     );
     assert_eq!(
         selected
@@ -335,6 +335,26 @@ fn all_user_selection_adds_a_missing_current_profile_and_sorts_other_sids() {
             .count(),
         1
     );
+}
+
+#[test]
+fn current_profile_wins_when_discovery_contains_the_same_sid() {
+    let current = user("Current", "S-1-5-21-250", r"C:\Users\Current");
+    let discovered = vec![
+        user("Current duplicate", "s-1-5-21-250", r"D:\Profiles\Current"),
+        user("Bob", "S-1-5-21-200", r"C:\Users\Bob"),
+    ];
+
+    let selected = select_user_profiles(true, current.clone(), discovered);
+
+    assert_eq!(
+        selected
+            .iter()
+            .map(|profile| profile.sid.to_ascii_uppercase())
+            .collect::<Vec<_>>(),
+        vec!["S-1-5-21-200", "S-1-5-21-250"]
+    );
+    assert_eq!(selected[1], current);
 }
 
 #[test]
