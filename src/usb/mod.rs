@@ -2,4 +2,5 @@
 
 pub mod correlate;
 pub mod model;
+pub mod shell_links;
 pub mod user_artifacts;
