@@ -529,10 +529,23 @@ fn canonical_identity(value: &str) -> Option<String> {
         value = (!segments.is_empty()).then(|| segments.join("\\"))?;
     }
 
-    // 接口解包后继续识别完整 WPD 包装；普通实例路径中的中间 USB 段仍原样保留。
-    if let Some(storage) = value.strip_prefix(r"SWD\WPDBUSENUM\_??_USBSTOR")
-        && (storage.is_empty() || storage.starts_with('\\') || storage.starts_with('#'))
-    {
+    // 仅识别已知 WPD/USBSTOR 包装；普通身份中的井号和中间 USB 段仍原样保留。
+    let storage = value
+        .strip_prefix(r"SWD\WPDBUSENUM\_??_USBSTOR")
+        .filter(|storage| {
+            storage.is_empty() || storage.starts_with('\\') || storage.starts_with('#')
+        })
+        .or_else(|| {
+            value
+                .strip_prefix("SWD#WPDBUSENUM#_??_USBSTOR")
+                .filter(|storage| storage.is_empty() || storage.starts_with('#'))
+        })
+        .or_else(|| {
+            value
+                .strip_prefix("_??_USBSTOR")
+                .filter(|storage| storage.is_empty() || storage.starts_with('#'))
+        });
+    if let Some(storage) = storage {
         let storage = storage.replace('#', "\\");
         let mut identity = "USBSTOR".to_string();
         for segment in storage.split('\\').filter(|segment| !segment.is_empty()) {

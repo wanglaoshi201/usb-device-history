@@ -218,6 +218,59 @@ fn prefixed_wpd_interface_continues_to_usbstor_canonicalization() {
 }
 
 #[test]
+fn hash_delimited_wpd_storage_joins_an_inventory_anchor() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
+    wpd.source_name = "WPD".to_string();
+    wpd.storage_id =
+        Some(r"SWD#WPDBUSENUM#_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![wpd, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn bare_usbstor_wrapper_joins_an_inventory_anchor() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut support = evidence(EvidenceAction::Seen, None, "support");
+    support.storage_id = Some(r"_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![support, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn ordinary_hash_delimited_instance_is_not_canonicalized() {
+    let anchor = inventory_instance(
+        "inventory",
+        r"USB\VID_1234&PID_5678\SERIAL-A",
+        "测试 USB 设备",
+    );
+    let mut support = evidence(EvidenceAction::Seen, None, "support");
+    support.device_instance = Some(r"ROOT#OTHER#USB#VID_1234&PID_5678#SERIAL-A".to_string());
+
+    let report = correlate_evidence(vec![support, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 1);
+    assert_eq!(timeline_event(&report, "support").profile_id, None);
+}
+
+#[test]
 fn canonical_wpd_storage_with_an_unowned_drive_stays_with_its_anchor() {
     let anchor = inventory_storage(
         "inventory",
