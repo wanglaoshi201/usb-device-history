@@ -12,6 +12,22 @@ fn metrics_scale_from_the_96_dpi_logical_baseline() {
 }
 
 #[test]
+fn metrics_round_small_values_symmetrically_at_common_dpi_levels() {
+    for (dpi, logical, expected) in [
+        (96, 1, 1),
+        (96, -1, -1),
+        (120, 2, 3),
+        (120, -2, -3),
+        (144, 1, 2),
+        (144, -1, -2),
+        (192, 1, 2),
+        (192, -1, -2),
+    ] {
+        assert_eq!(UiMetrics::new(dpi).scale(logical), expected);
+    }
+}
+
+#[test]
 fn zero_dpi_falls_back_to_the_windows_7_logical_baseline() {
     let metrics = UiMetrics::new(0);
 

@@ -36,9 +36,15 @@ impl UiMetrics {
         self.dpi
     }
 
-    /// 用 64 位中间值缩放并饱和到 `i32`，防止异常 DPI 或尺寸造成溢出。
+    /// 用 64 位中间值对称地四舍五入，并饱和到 `i32`，避免小尺寸偏差和溢出。
     pub(super) fn scale(self, logical: i32) -> i32 {
-        let scaled = (logical as i64 * self.dpi as i64) / BASE_DPI as i64;
+        let product = logical as i64 * self.dpi as i64;
+        let rounded = if product >= 0 {
+            product + (BASE_DPI / 2) as i64
+        } else {
+            product - (BASE_DPI / 2) as i64
+        };
+        let scaled = rounded / BASE_DPI as i64;
         scaled.clamp(i32::MIN as i64, i32::MAX as i64) as i32
     }
 }
