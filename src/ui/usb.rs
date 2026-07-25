@@ -3,6 +3,7 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, Local, Utc};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, Result, w};
@@ -19,7 +20,11 @@ use crate::usb::model::{
 };
 
 use super::tables::set_list_columns;
-use super::{WindowState, create_control, create_static, set_text, wide};
+use super::theme::UiMetrics;
+use super::{
+    UiLayout, WindowState, create_control, create_static, move_control, set_control_font,
+    set_list_font, set_text, wide,
+};
 
 pub(super) const ID_USB_ACTION_FILTER: i32 = 220;
 pub(super) const ID_USB_CONFIDENCE_FILTER: i32 = 221;
@@ -250,7 +255,7 @@ pub(super) struct UsbControls {
 
 impl UsbControls {
     /// 创建 Windows 7 自带的 Tab、ComboBox 和 owner-data ListView。
-    pub(super) unsafe fn create(parent: HWND) -> Result<Self> {
+    pub(super) unsafe fn create(parent: HWND, metrics: UiMetrics) -> Result<Self> {
         let tabs = unsafe {
             create_control(
                 WINDOW_EX_STYLE::default(),
@@ -309,7 +314,7 @@ impl UsbControls {
                 WPARAM(0),
                 LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
             );
-            set_list_columns(list, &PROFILE_COLUMNS);
+            set_list_columns(list, &PROFILE_COLUMNS, metrics);
         }
 
         Ok(Self {
@@ -345,36 +350,31 @@ impl UsbControls {
         }
     }
 
-    /// 第二行筛选、Tab 和列表使用固定纵向节奏，详情框由主布局放在其下方。
-    pub(super) unsafe fn layout(&self, content_x: i32, content_width: i32, details_top: i32) {
-        let _ = unsafe { MoveWindow(self.action_label, content_x, 101, 48, 22, true) };
-        let _ = unsafe { MoveWindow(self.action_filter, content_x + 50, 95, 165, 180, true) };
-        let _ = unsafe { MoveWindow(self.confidence_label, content_x + 230, 101, 85, 22, true) };
-        let _ = unsafe { MoveWindow(self.confidence_filter, content_x + 318, 95, 175, 180, true) };
+    /// USB 控件只消费主窗口计算好的物理像素矩形，不再维护第二套裸坐标。
+    pub(super) unsafe fn layout(&self, layout: &UiLayout) {
+        unsafe {
+            move_control(self.action_label, layout.usb_action_label);
+            move_control(self.action_filter, layout.usb_action_filter);
+            move_control(self.confidence_label, layout.usb_confidence_label);
+            move_control(self.confidence_filter, layout.usb_confidence_filter);
+            move_control(self.tabs, layout.usb_tabs);
+            // ListView 是 Tab 的同级窗口，但严格放在其视觉客户区内。
+            move_control(self.list, layout.usb_list);
+        }
+    }
 
-        let tab_top = 130;
-        let tab_height = (details_top - tab_top - 10).max(150);
-        let _ = unsafe {
-            MoveWindow(
-                self.tabs,
-                content_x,
-                tab_top,
-                content_width,
-                tab_height,
-                true,
-            )
-        };
-        // ListView 是 Tab 的同级窗口，但严格放在其客户区内，避免额外子窗口转发。
-        let _ = unsafe {
-            MoveWindow(
-                self.list,
-                content_x + 8,
-                tab_top + 30,
-                (content_width - 16).max(1),
-                (tab_height - 38).max(1),
-                true,
-            )
-        };
+    /// Tab、组合框、标签及 ListView/Header 统一使用正文高 DPI 字体。
+    pub(super) unsafe fn apply_font(&self, font: HFONT) {
+        for control in [
+            self.tabs,
+            self.action_label,
+            self.action_filter,
+            self.confidence_label,
+            self.confidence_filter,
+        ] {
+            unsafe { set_control_font(control, font) };
+        }
+        unsafe { set_list_font(self.list, font) };
     }
 
     fn visible_count(&self) -> usize {
@@ -493,7 +493,7 @@ pub(super) unsafe fn render(state: &WindowState) {
         state.usb.profile_indices.borrow_mut().clear();
         state.usb.timeline_indices.borrow_mut().clear();
         state.usb.unmatched_indices.borrow_mut().clear();
-        unsafe { configure_list(&state.usb) };
+        unsafe { configure_list(&state.usb, state.theme.metrics) };
         let _ = set_text(state.details, USB_FIXED_WARNING);
         let _ = set_text(
             state.status,
@@ -516,20 +516,20 @@ pub(super) unsafe fn render(state: &WindowState) {
         unsafe { sort_view_indices(&state.usb, view, &report.deep) };
     }
     unsafe {
-        configure_list(&state.usb);
+        configure_list(&state.usb, state.theme.metrics);
         show_overview(state, report);
         update_status(state, report);
     }
 }
 
-unsafe fn configure_list(controls: &UsbControls) {
+unsafe fn configure_list(controls: &UsbControls, metrics: UiMetrics) {
     let columns: &[(&str, i32)] = match controls.view {
         UsbView::Profiles => &PROFILE_COLUMNS,
         UsbView::Timeline => &TIMELINE_COLUMNS,
         UsbView::Unmatched => &UNMATCHED_COLUMNS,
     };
     unsafe {
-        set_list_columns(controls.list, columns);
+        set_list_columns(controls.list, columns, metrics);
         SendMessageW(
             controls.list,
             LVM_SETITEMCOUNT,
@@ -605,7 +605,7 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> b
                 _ => UsbView::Profiles,
             };
             unsafe {
-                configure_list(&state.usb);
+                configure_list(&state.usb, state.theme.metrics);
                 if let Some(report) = state.report.as_ref().map(|report| &report.usb) {
                     show_overview(state, report);
                     update_status(state, report);

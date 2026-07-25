@@ -11,6 +11,7 @@ use crate::presentation::{
     source_status_text,
 };
 
+use super::theme::UiMetrics;
 use super::{Page, WindowState, set_text, wide};
 
 pub(super) const NETWORK_COLUMNS: [(&str, i32); 7] = [
@@ -32,7 +33,7 @@ pub(super) const BROWSER_COLUMNS: [(&str, i32); 7] = [
     ("来源", 200),
 ];
 
-pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32)]) {
+pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32)], metrics: UiMetrics) {
     unsafe {
         SendMessageW(list, LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
     }
@@ -41,7 +42,8 @@ pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32)]) {
         let mut text = wide(name);
         let column = LVCOLUMNW {
             mask: LVCF_TEXT | LVCF_WIDTH,
-            cx: *width,
+            // 列宽常量均为 96 DPI 逻辑像素；每次重建都从原值缩放，避免重复放大。
+            cx: metrics.scale(*width),
             pszText: PWSTR(text.as_mut_ptr()),
             ..Default::default()
         };
@@ -207,7 +209,7 @@ unsafe fn copy_to_list_buffer(item: &LVITEMW, value: &str) {
 }
 
 pub(super) unsafe fn render_network_report(state: &WindowState, report: &NetworkScanReport) {
-    unsafe { set_list_columns(state.list, &NETWORK_COLUMNS) };
+    unsafe { set_list_columns(state.list, &NETWORK_COLUMNS, state.theme.metrics) };
     let mut row_index = 0;
     for event in report
         .events

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
+use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -22,7 +22,6 @@ use crate::presentation::{
 use crate::{ScanReport, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
 mod tables;
-// 主题资源先保持独立，控件只在窗口初始化后借用其中的 GDI 句柄。
 #[allow(dead_code)]
 mod theme;
 mod usb;
@@ -30,6 +29,7 @@ use tables::{
     BROWSER_COLUMNS, handle_notify, render_browser_report, render_network_report,
     render_source_details, set_list_columns,
 };
+use theme::{ThemeResources, UiMetrics};
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
 
@@ -46,6 +46,230 @@ const ID_SEARCH: i32 = 210;
 const ID_DATE_FROM: i32 = 211;
 const ID_DATE_TO: i32 = 212;
 
+/// 客户区中的物理像素矩形；所有边界均由同一个纯布局函数计算。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UiRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl UiRect {
+    fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// 主窗口全部固定控件的位置。
+///
+/// `calculate_layout` 接收真实客户区物理像素，常量则统一按 96 DPI 逻辑像素缩放；
+/// 这样 Win7 系统 DPI 模式下不会发生某些控件缩放、另一些仍使用裸坐标的问题。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UiLayout {
+    nav_buttons: [UiRect; 6],
+    title: UiRect,
+    admin_rescan: UiRect,
+    refresh: UiRect,
+    common_filters: UiRect,
+    filter_labels: [UiRect; 3],
+    search: UiRect,
+    date_from: UiRect,
+    date_to: UiRect,
+    apply_filter: UiRect,
+    clear_filter: UiRect,
+    usb_filters: UiRect,
+    usb_action_label: UiRect,
+    usb_action_filter: UiRect,
+    usb_confidence_label: UiRect,
+    usb_confidence_filter: UiRect,
+    usb_tabs: UiRect,
+    usb_list: UiRect,
+    usb_details: UiRect,
+    history_list: UiRect,
+    history_details: UiRect,
+    source_details: UiRect,
+    placeholder: UiRect,
+    status: UiRect,
+}
+
+/// 从系统 DPI 和客户区大小生成唯一布局；按钮是否隐藏不参与计算，管理员模式不抖动。
+fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
+    let scale = |value| metrics.scale(value);
+    let rect = |left, top, width, height| UiRect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+
+    let margin = scale(16);
+    let content_left = margin + scale(184) + margin;
+    let content_right = width - margin;
+    let content_width = (content_right - content_left).max(1);
+    let header_top = margin;
+    let button_height = scale(36);
+    let refresh = rect(
+        content_right - scale(120),
+        header_top,
+        scale(120),
+        button_height,
+    );
+    let admin_rescan = rect(
+        refresh.left - margin - scale(200),
+        header_top,
+        scale(200),
+        button_height,
+    );
+    let title = UiRect {
+        left: content_left,
+        top: header_top,
+        right: (admin_rescan.left - margin).max(content_left + 1),
+        bottom: header_top + scale(40),
+    };
+
+    let nav_buttons = std::array::from_fn(|index| {
+        rect(margin, scale(72 + index as i32 * 48), scale(168), scale(36))
+    });
+
+    let common_top = scale(72);
+    let filter_height = scale(32);
+    let common_filters = rect(content_left, common_top, content_width, filter_height);
+    let label_top = common_top + scale(6);
+    let label_height = scale(20);
+    let filter_labels = [
+        rect(content_left, label_top, scale(44), label_height),
+        rect(
+            content_left + scale(232),
+            label_top,
+            scale(44),
+            label_height,
+        ),
+        rect(
+            content_left + scale(400),
+            label_top,
+            scale(44),
+            label_height,
+        ),
+    ];
+    let search = rect(
+        content_left + scale(48),
+        common_top,
+        scale(176),
+        filter_height,
+    );
+    let date_from = rect(
+        content_left + scale(280),
+        common_top,
+        scale(104),
+        filter_height,
+    );
+    let date_to = rect(
+        content_left + scale(448),
+        common_top,
+        scale(104),
+        filter_height,
+    );
+    let apply_filter = rect(
+        content_left + scale(560),
+        common_top,
+        scale(56),
+        filter_height,
+    );
+    let clear_filter = rect(
+        content_left + scale(624),
+        common_top,
+        scale(56),
+        filter_height,
+    );
+
+    let usb_top = scale(112);
+    let usb_filters = rect(content_left, usb_top, content_width, filter_height);
+    let usb_action_label = rect(content_left, usb_top + scale(6), scale(48), label_height);
+    // ComboBox 的窗口高度同时决定下拉列表高度；选择框本身仍由系统按字体绘制。
+    let usb_action_filter = rect(content_left + scale(52), usb_top, scale(164), scale(180));
+    let usb_confidence_label = rect(
+        content_left + scale(232),
+        usb_top + scale(6),
+        scale(92),
+        label_height,
+    );
+    let usb_confidence_filter = rect(content_left + scale(328), usb_top, scale(176), scale(180));
+
+    let status = rect(
+        content_left,
+        height - margin - scale(42),
+        content_width,
+        scale(42),
+    );
+    let details_bottom = status.top - margin;
+    let details_top = details_bottom - scale(136);
+    let usb_details = UiRect {
+        left: content_left,
+        top: details_top,
+        right: content_right,
+        bottom: details_bottom,
+    };
+    let tabs_top = scale(152);
+    let tabs_bottom = details_top - scale(8);
+    let usb_tabs = UiRect {
+        left: content_left,
+        top: tabs_top,
+        right: content_right,
+        bottom: tabs_bottom,
+    };
+    let usb_list = UiRect {
+        left: content_left + scale(8),
+        top: tabs_top + scale(30),
+        right: content_right - scale(8),
+        bottom: tabs_bottom - scale(8),
+    };
+    let history_list = UiRect {
+        left: content_left,
+        top: usb_top,
+        right: content_right,
+        bottom: tabs_bottom,
+    };
+    let history_details = usb_details;
+    let source_details = UiRect {
+        left: content_left,
+        top: common_top,
+        right: content_right,
+        bottom: details_bottom,
+    };
+
+    UiLayout {
+        nav_buttons,
+        title,
+        admin_rescan,
+        refresh,
+        common_filters,
+        filter_labels,
+        search,
+        date_from,
+        date_to,
+        apply_filter,
+        clear_filter,
+        usb_filters,
+        usb_action_label,
+        usb_action_filter,
+        usb_confidence_label,
+        usb_confidence_filter,
+        usb_tabs,
+        usb_list,
+        usb_details,
+        history_list,
+        history_details,
+        source_details,
+        placeholder: source_details,
+        status,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
@@ -57,6 +281,8 @@ enum Page {
 
 /// 主窗口持有的少量控件状态；采集任务通过标准库通道返回，避免阻塞消息循环。
 struct WindowState {
+    // 子窗口随父窗口先销毁，随后 `WindowState` 才释放其独占的 GDI 字体和画刷。
+    theme: ThemeResources,
     page: Page,
     title: HWND,
     list: HWND,
@@ -91,6 +317,7 @@ pub fn run() -> Result<()> {
     unsafe {
         // Windows 7 已支持系统 DPI 感知；失败时仍可使用系统默认缩放运行。
         let _ = SetProcessDPIAware();
+        let metrics = UiMetrics::new(theme::system_dpi(HWND::default()));
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: common_control_classes(),
@@ -119,8 +346,8 @@ pub fn run() -> Result<()> {
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1060,
-            680,
+            metrics.scale(1280),
+            metrics.scale(800),
             None,
             None,
             instance,
@@ -180,8 +407,10 @@ unsafe extern "system" fn window_proc(
         WM_GETMINMAXINFO => {
             if lparam.0 != 0 {
                 let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                limits.ptMinTrackSize.x = 800;
-                limits.ptMinTrackSize.y = 560;
+                // Windows 7 使用进程级系统 DPI；最小跟踪尺寸也必须使用同一倍率。
+                let metrics = UiMetrics::new(theme::system_dpi(HWND::default()));
+                limits.ptMinTrackSize.x = metrics.scale(1024);
+                limits.ptMinTrackSize.y = metrics.scale(720);
             }
             LRESULT(0)
         }
@@ -262,6 +491,7 @@ unsafe extern "system" fn window_proc(
 unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     // `IsUserAnAdmin` 在 Windows 7 可用；每个进程只检查一次，刷新时复用该范围。
     let include_all_users = unsafe { IsUserAnAdmin().as_bool() };
+    let theme = ThemeResources::create(parent);
     let nav_buttons = [
         unsafe { create_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
         unsafe { create_button(parent, ID_NAV_USB, w!("USB 设备"))? },
@@ -324,9 +554,9 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
             WPARAM(0),
             LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER) as isize),
         );
-        set_list_columns(browser_list, &BROWSER_COLUMNS);
+        set_list_columns(browser_list, &BROWSER_COLUMNS, theme.metrics);
     }
-    let usb = unsafe { usb::UsbControls::create(parent)? };
+    let usb = unsafe { usb::UsbControls::create(parent, theme.metrics)? };
 
     let details = unsafe {
         create_control(
@@ -350,7 +580,8 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let status = unsafe { create_static(parent, w!("准备扫描本机 USB 历史……"))? };
     let (sender, receiver) = mpsc::channel();
 
-    Ok(WindowState {
+    let state = WindowState {
+        theme,
         page: Page::Usb,
         title,
         list,
@@ -378,7 +609,58 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         sort_ascending: true,
         scanning: false,
         include_all_users,
-    })
+    };
+    unsafe { apply_fonts(&state) };
+    Ok(state)
+}
+
+/// 仅向非空 GDI 字体句柄发送 `WM_SETFONT`；资源不足时沿用控件默认字体。
+unsafe fn set_control_font(control: HWND, font: HFONT) {
+    if !font.0.is_null() {
+        unsafe {
+            SendMessageW(control, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+    }
+}
+
+/// ListView 表头是独立子窗口，必须和列表本身一起设置字体。
+unsafe fn set_list_font(list: HWND, font: HFONT) {
+    unsafe { set_control_font(list, font) };
+    let header = unsafe { SendMessageW(list, LVM_GETHEADER, WPARAM(0), LPARAM(0)) };
+    if header.0 != 0 {
+        unsafe { set_control_font(HWND(header.0 as *mut c_void), font) };
+    }
+}
+
+/// 字体只影响显示；任何空句柄都会被忽略，不影响扫描、筛选和消息通知。
+unsafe fn apply_fonts(state: &WindowState) {
+    unsafe { set_control_font(state.title, state.theme.title_font) };
+    for button in state.nav_buttons {
+        unsafe { set_control_font(button, state.theme.nav_font) };
+    }
+    unsafe { set_control_font(state.status, state.theme.small_font) };
+
+    for control in [
+        state.refresh,
+        state.admin_rescan,
+        state.search,
+        state.date_from,
+        state.date_to,
+        state.apply_filter,
+        state.clear_filter,
+        state.filter_labels[0],
+        state.filter_labels[1],
+        state.filter_labels[2],
+        state.details,
+        state.placeholder,
+    ] {
+        unsafe { set_control_font(control, state.theme.body_font) };
+    }
+    unsafe {
+        set_list_font(state.list, state.theme.body_font);
+        set_list_font(state.browser_list, state.theme.body_font);
+        state.usb.apply_font(state.theme.body_font);
+    }
 }
 
 unsafe fn create_button(parent: HWND, id: i32, text: PCWSTR) -> Result<HWND> {
@@ -662,105 +944,64 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     if unsafe { GetClientRect(window, &mut client) }.is_err() {
         return;
     }
-    let width = (client.right - client.left).max(640);
-    let height = (client.bottom - client.top).max(420);
-    let nav_width = 170;
-    let content_x = nav_width + 20;
-    let content_width = width - content_x - 20;
-
+    let layout = calculate_layout(
+        state.theme.metrics,
+        client.right - client.left,
+        client.bottom - client.top,
+    );
+    debug_assert!(layout.common_filters.bottom < layout.usb_filters.top);
     for (index, button) in state.nav_buttons.iter().enumerate() {
-        let _ = unsafe { MoveWindow(*button, 12, 24 + index as i32 * 44, 145, 34, true) };
+        unsafe { move_control(*button, layout.nav_buttons[index]) };
     }
-    let _ = unsafe {
-        MoveWindow(
-            state.title,
-            content_x,
-            20,
-            title_width(content_width),
-            32,
-            true,
-        )
-    };
-    let _ = unsafe { MoveWindow(state.refresh, width - 135, 18, 115, 32, true) };
-    let _ = unsafe { MoveWindow(state.admin_rescan, width - 335, 18, 190, 32, true) };
-    let _ = unsafe { MoveWindow(state.filter_labels[0], content_x, 63, 42, 24, true) };
-    let _ = unsafe { MoveWindow(state.search, content_x + 43, 58, 190, 28, true) };
-    let _ = unsafe { MoveWindow(state.filter_labels[1], content_x + 243, 63, 42, 24, true) };
-    let _ = unsafe { MoveWindow(state.date_from, content_x + 286, 58, 100, 28, true) };
-    let _ = unsafe { MoveWindow(state.filter_labels[2], content_x + 396, 63, 42, 24, true) };
-    let _ = unsafe { MoveWindow(state.date_to, content_x + 439, 58, 100, 28, true) };
-    let _ = unsafe { MoveWindow(state.apply_filter, content_x + 549, 58, 65, 28, true) };
-    let _ = unsafe { MoveWindow(state.clear_filter, content_x + 622, 58, 65, 28, true) };
-    let _ = unsafe {
-        MoveWindow(
-            state.status,
-            content_x,
-            height - 48,
-            content_width,
-            36,
-            true,
-        )
-    };
+    unsafe {
+        move_control(state.title, layout.title);
+        move_control(state.refresh, layout.refresh);
+        move_control(state.admin_rescan, layout.admin_rescan);
+        move_control(state.filter_labels[0], layout.filter_labels[0]);
+        move_control(state.filter_labels[1], layout.filter_labels[1]);
+        move_control(state.filter_labels[2], layout.filter_labels[2]);
+        move_control(state.search, layout.search);
+        move_control(state.date_from, layout.date_from);
+        move_control(state.date_to, layout.date_to);
+        move_control(state.apply_filter, layout.apply_filter);
+        move_control(state.clear_filter, layout.clear_filter);
+        move_control(state.status, layout.status);
+    }
 
     if state.page == Page::Usb {
-        let details_height = (height / 4).clamp(115, 170);
-        let details_top = height - 58 - details_height;
-        unsafe { state.usb.layout(content_x, content_width, details_top) };
-        let _ = unsafe {
-            MoveWindow(
-                state.details,
-                content_x,
-                details_top,
-                content_width,
-                details_height,
-                true,
-            )
-        };
+        unsafe {
+            state.usb.layout(&layout);
+            move_control(state.details, layout.usb_details);
+        }
     } else if matches!(state.page, Page::Network | Page::Browser) {
-        let list_height = (height - 305).max(130);
         let active_list = if state.page == Page::Browser {
             state.browser_list
         } else {
             state.list
         };
-        let _ = unsafe { MoveWindow(active_list, content_x, 98, content_width, list_height, true) };
-        let _ = unsafe {
-            MoveWindow(
-                state.details,
-                content_x,
-                108 + list_height,
-                content_width,
-                height - list_height - 166,
-                true,
-            )
-        };
+        unsafe {
+            move_control(active_list, layout.history_list);
+            move_control(state.details, layout.history_details);
+        }
     } else {
-        let _ = unsafe {
-            MoveWindow(
-                state.details,
-                content_x,
-                65,
-                content_width,
-                height - 125,
-                true,
-            )
-        };
-        let _ = unsafe {
-            MoveWindow(
-                state.placeholder,
-                content_x,
-                75,
-                content_width,
-                height - 135,
-                true,
-            )
-        };
+        unsafe {
+            move_control(state.details, layout.source_details);
+            move_control(state.placeholder, layout.placeholder);
+        }
     }
 }
 
-/// 标题始终在管理员按钮左侧保留 10 像素；按钮隐藏时沿用该安全宽度，避免切换权限状态抖动。
-fn title_width(content_width: i32) -> i32 {
-    (content_width - 325).max(80)
+unsafe fn move_control(control: HWND, rect: UiRect) {
+    let _ = unsafe {
+        MoveWindow(
+            control,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+            true,
+        )
+    };
 }
 
 /// 只有用户主动点击后才通过 UAC 启动同一程序；原窗口和数据不会被修改。
@@ -844,4 +1085,4 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 #[path = "../tests/support/ui_layout_unit.rs"]
-mod tests;
+mod ui_layout_unit;

@@ -111,7 +111,7 @@ impl Drop for ThemeResources {
 }
 
 /// Windows 7 只有系统级 DPI；获取窗口 DC 后必须在所有路径成对调用 `ReleaseDC`。
-fn system_dpi(window: HWND) -> u32 {
+pub(super) fn system_dpi(window: HWND) -> u32 {
     let dc = unsafe { GetDC(window) };
     if dc.0.is_null() {
         return BASE_DPI;
