@@ -17,6 +17,17 @@ enum DeviceKey {
     Container(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AliasOwner {
+    Unique(usize),
+    Ambiguous,
+}
+
+enum IndirectAssociation {
+    Matched(usize, String),
+    Unmatched(String),
+}
+
 #[derive(Default)]
 struct Group {
     evidence_indices: Vec<usize>,
@@ -26,6 +37,10 @@ struct Group {
 
 /// 对扫描所得证据精确去重、确定性编号，并生成保守关联的设备档案。
 pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
+    let mut evidence = evidence;
+    for record in &mut evidence {
+        record.id = 0;
+    }
     let mut seen = HashSet::new();
     let mut evidence: Vec<_> = evidence
         .into_iter()
@@ -36,7 +51,7 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         record.id = index as u64 + 1;
     }
 
-    let mut owners = BTreeMap::<DeviceKey, usize>::new();
+    let mut owners = BTreeMap::<DeviceKey, AliasOwner>::new();
     let mut groups = Vec::<Group>::new();
     let mut timeline = Vec::with_capacity(evidence.len());
 
@@ -45,8 +60,14 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         let aliases = device_aliases(record);
         let matched_profiles: BTreeSet<_> = aliases
             .iter()
-            .filter_map(|(key, _, _)| owners.get(key).copied())
+            .filter_map(|(key, _, _)| match owners.get(key) {
+                Some(AliasOwner::Unique(profile_id)) => Some(*profile_id),
+                _ => None,
+            })
             .collect();
+        let has_ambiguous_alias = aliases
+            .iter()
+            .any(|(key, _, _)| owners.get(key) == Some(&AliasOwner::Ambiguous));
 
         let (profile_id, confidence, reason, conflict) = match matched_profiles.len() {
             0 if aliases.is_empty() => (
@@ -56,17 +77,39 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                 None,
             ),
             0 => {
-                let profile_id = groups.len();
-                groups.push(Group {
-                    evidence_indices: vec![index],
-                    exact_key: exact_alias(&aliases),
-                    conflict: None,
-                });
-                for (key, _, _) in &aliases {
-                    owners.insert(key.clone(), profile_id);
+                let safe_aliases: Vec<_> = aliases
+                    .iter()
+                    .filter(|(key, _, _)| !owners.contains_key(key))
+                    .cloned()
+                    .collect();
+                if has_ambiguous_alias && exact_alias(&safe_aliases).is_none() {
+                    let message = "强标识在本次扫描中已指向多个设备档案".to_string();
+                    (
+                        None,
+                        AssociationConfidence::Indirect,
+                        message.clone(),
+                        Some(message),
+                    )
+                } else {
+                    let profile_id = groups.len();
+                    let conflict =
+                        has_ambiguous_alias.then(|| "证据包含已歧义的共享强标识".to_string());
+                    groups.push(Group {
+                        evidence_indices: vec![index],
+                        exact_key: exact_alias(&safe_aliases),
+                        conflict: conflict.clone(),
+                    });
+                    for (key, _, _) in &safe_aliases {
+                        owners.insert(key.clone(), AliasOwner::Unique(profile_id));
+                    }
+                    let (confidence, reason) = strongest_alias(&safe_aliases);
+                    let reason = if has_ambiguous_alias {
+                        format!("{reason}；共享强标识已标记为歧义")
+                    } else {
+                        reason.to_string()
+                    };
+                    (Some(profile_id), confidence, reason, conflict)
                 }
-                let (confidence, reason) = strongest_alias(&aliases);
-                (Some(profile_id), confidence, reason.to_string(), None)
             }
             1 => {
                 let profile_id = *matched_profiles.iter().next().expect("已确认仅有一个档案");
@@ -78,6 +121,11 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                     // 共享实例或容器不能覆盖互斥的 VID/PID/序列号；精确身份另建档案。
                     let message = "共享强标识对应的有效 VID、PID、序列号与已有档案冲突".to_string();
                     groups[profile_id].conflict = Some(message.clone());
+                    for (key, _, _) in &aliases {
+                        if owners.get(key) == Some(&AliasOwner::Unique(profile_id)) {
+                            owners.insert(key.clone(), AliasOwner::Ambiguous);
+                        }
+                    }
                     let new_profile_id = groups.len();
                     let safe_aliases: Vec<_> = aliases
                         .iter()
@@ -91,7 +139,7 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                         conflict: Some(message.clone()),
                     });
                     for (key, _, _) in safe_aliases {
-                        owners.insert(key, new_profile_id);
+                        owners.insert(key, AliasOwner::Unique(new_profile_id));
                     }
                     (
                         Some(new_profile_id),
@@ -105,10 +153,31 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                         groups[profile_id].exact_key = current_exact;
                     }
                     for (key, _, _) in &aliases {
-                        owners.insert(key.clone(), profile_id);
+                        if !owners.contains_key(key) {
+                            owners.insert(key.clone(), AliasOwner::Unique(profile_id));
+                        }
                     }
-                    let (confidence, reason) = strongest_alias(&aliases);
-                    (Some(profile_id), confidence, reason.to_string(), None)
+                    let matched_aliases: Vec<_> = aliases
+                        .iter()
+                        .filter(|(key, _, _)| {
+                            owners.get(key) == Some(&AliasOwner::Unique(profile_id))
+                        })
+                        .cloned()
+                        .collect();
+                    let (confidence, reason) = strongest_alias(&matched_aliases);
+                    let conflict =
+                        has_ambiguous_alias.then(|| "证据包含已歧义的共享强标识".to_string());
+                    if let Some(message) = &conflict {
+                        if groups[profile_id].conflict.is_none() {
+                            groups[profile_id].conflict = Some(message.clone());
+                        }
+                    }
+                    let reason = if has_ambiguous_alias {
+                        format!("{reason}；共享强标识已标记为歧义")
+                    } else {
+                        reason.to_string()
+                    };
+                    (Some(profile_id), confidence, reason, conflict)
                 }
             }
             _ => {
@@ -164,16 +233,21 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         if event.profile_id.is_some() || event.conflict.is_some() {
             continue;
         }
-        if let Some((profile_id, reason)) = indirect_owner(
+        match indirect_owner(
             &evidence[index],
             &storage_owners,
             &volume_owners,
             &drive_owners,
         ) {
-            event.profile_id = Some(profile_id);
-            event.confidence = Some(AssociationConfidence::Indirect);
-            event.association_reason = reason;
-            groups[profile_id].evidence_indices.push(index);
+            IndirectAssociation::Matched(profile_id, reason) => {
+                event.profile_id = Some(profile_id);
+                event.confidence = Some(AssociationConfidence::Indirect);
+                event.association_reason = reason;
+                groups[profile_id].evidence_indices.push(index);
+            }
+            IndirectAssociation::Unmatched(reason) => {
+                event.association_reason = reason;
+            }
         }
     }
 
@@ -327,7 +401,13 @@ fn indirect_owner(
     storage_owners: &BTreeMap<String, Option<usize>>,
     volume_owners: &BTreeMap<String, Option<usize>>,
     drive_owners: &BTreeMap<String, Option<usize>>,
-) -> Option<(usize, String)> {
+) -> IndirectAssociation {
+    let mut candidates = BTreeSet::new();
+    let mut matched_values = Vec::new();
+    let mut has_value = false;
+    let mut has_ambiguous_value = false;
+
+    // 所有已提供的间接标识必须共同支持同一档案；任一歧义值都会阻止关联。
     for (value, owners, label) in [
         (record.storage_id.as_deref(), storage_owners, "存储标识"),
         (record.volume_guid.as_deref(), volume_owners, "卷标识"),
@@ -336,18 +416,31 @@ fn indirect_owner(
         let Some(value) = value.and_then(normalized) else {
             continue;
         };
+        has_value = true;
         match owners.get(&value) {
             Some(Some(profile_id)) => {
-                return Some((
-                    *profile_id,
-                    format!("{label} {value} 在本次扫描中只映射到此设备"),
-                ));
+                candidates.insert(*profile_id);
+                matched_values.push(format!("{label} {value}"));
             }
-            Some(None) => return None,
+            Some(None) => has_ambiguous_value = true,
             None => {}
         }
     }
-    None
+
+    if has_ambiguous_value {
+        IndirectAssociation::Unmatched("至少一个间接标识在多个设备档案间存在歧义".to_string())
+    } else if candidates.len() > 1 {
+        IndirectAssociation::Unmatched("间接标识分别指向多个设备档案".to_string())
+    } else if let Some(profile_id) = candidates.into_iter().next() {
+        IndirectAssociation::Matched(
+            profile_id,
+            format!("{} 在本次扫描中只映射到此设备", matched_values.join("、")),
+        )
+    } else if has_value {
+        IndirectAssociation::Unmatched("提供的间接标识未映射到已确认设备档案".to_string())
+    } else {
+        IndirectAssociation::Unmatched("没有可用于间接关联的标识".to_string())
+    }
 }
 
 fn build_profile(
@@ -364,9 +457,12 @@ fn build_profile(
         .unwrap_or_else(|| "未知 USB 设备".to_string());
     let category = first_raw_field(&indices, evidence, "设备类别");
     let vendor_name = first_raw_field(&indices, evidence, "厂商");
-    let vid = first_identifier(&indices, evidence, |record| record.vid.as_deref());
-    let pid = first_identifier(&indices, evidence, |record| record.pid.as_deref());
-    let serial = first_identifier(&indices, evidence, |record| record.serial.as_deref());
+    let (vid, pid, serial) = match &group.exact_key {
+        Some(DeviceKey::Exact(vid, pid, serial)) => {
+            (Some(vid.clone()), Some(pid.clone()), Some(serial.clone()))
+        }
+        _ => (None, None, None),
+    };
 
     let device_instances = sorted_identifiers(&indices, evidence, |record| {
         record.device_instance.as_deref()
@@ -380,23 +476,33 @@ fn build_profile(
     let first_seen = times.iter().min().copied();
     let last_seen = times.iter().max().copied();
 
-    let state = indices
-        .iter()
-        .filter_map(|index| {
-            let record = &evidence[*index];
-            match (record.action, record.time) {
-                (EvidenceAction::Connected, Some(time)) => {
-                    Some((time, record.id, ConnectionState::Connected))
-                }
-                (EvidenceAction::Disconnected, Some(time)) => {
-                    Some((time, record.id, ConnectionState::Disconnected))
-                }
-                _ => None,
+    let mut state_time = None;
+    let mut state = ConnectionState::Unknown;
+    for index in &indices {
+        let record = &evidence[*index];
+        let next_state = match record.action {
+            EvidenceAction::Connected => ConnectionState::Connected,
+            EvidenceAction::Disconnected => ConnectionState::Disconnected,
+            _ => continue,
+        };
+        let Some(time) = record.time else {
+            continue;
+        };
+        match state_time {
+            None => {
+                state_time = Some(time);
+                state = next_state;
             }
-        })
-        .max_by_key(|(time, id, _)| (*time, *id))
-        .map(|(_, _, state)| state)
-        .unwrap_or(ConnectionState::Unknown);
+            Some(latest) if time > latest => {
+                state_time = Some(time);
+                state = next_state;
+            }
+            Some(latest) if time == latest && state != next_state => {
+                state = ConnectionState::Unknown;
+            }
+            _ => {}
+        }
+    }
 
     let evidence_ids: Vec<_> = indices.iter().map(|index| evidence[*index].id).collect();
     let highest_confidence = indices
@@ -436,16 +542,6 @@ fn first_raw_field(
             .find(|(key, value)| key == name && !value.trim().is_empty())
             .map(|(_, value)| value.trim().to_string())
     })
-}
-
-fn first_identifier<'a>(
-    indices: &[usize],
-    evidence: &'a [UsbEvidenceRecord],
-    get: impl Fn(&'a UsbEvidenceRecord) -> Option<&'a str>,
-) -> Option<String> {
-    indices
-        .iter()
-        .find_map(|index| get(&evidence[*index]).and_then(normalized))
 }
 
 fn sorted_identifiers<'a>(
