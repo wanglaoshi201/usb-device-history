@@ -244,6 +244,75 @@ fn pairs_later_disconnect_with_connected_for_same_profile() {
 }
 
 #[test]
+fn high_confidence_exact_identity_does_not_create_a_confirmed_session() {
+    let connected = exact(
+        EvidenceAction::Connected,
+        Some(1),
+        "connected",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    let disconnected = exact(
+        EvidenceAction::Disconnected,
+        Some(2),
+        "disconnected",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+
+    let report = correlate_evidence(vec![disconnected, connected]);
+
+    assert!(
+        report
+            .timeline
+            .iter()
+            .all(|event| event.paired_evidence_id.is_none() && event.duration_seconds.is_none())
+    );
+}
+
+#[test]
+fn indirect_events_do_not_replace_or_close_a_confirmed_connection() {
+    let mut confirmed_connected = evidence(EvidenceAction::Connected, Some(1), "confirmed-connect");
+    confirmed_connected.device_instance = Some("INSTANCE-A".to_string());
+    confirmed_connected.drive_letter = Some("E:".to_string());
+    let mut indirect_connected = evidence(EvidenceAction::Connected, Some(2), "indirect-connect");
+    indirect_connected.drive_letter = Some("E:".to_string());
+    let mut indirect_disconnected =
+        evidence(EvidenceAction::Disconnected, Some(3), "indirect-disconnect");
+    indirect_disconnected.drive_letter = Some("E:".to_string());
+    let mut confirmed_disconnected = evidence(
+        EvidenceAction::Disconnected,
+        Some(4),
+        "confirmed-disconnect",
+    );
+    confirmed_disconnected.device_instance = Some("INSTANCE-A".to_string());
+
+    let report = correlate_evidence(vec![
+        confirmed_disconnected,
+        indirect_disconnected,
+        indirect_connected,
+        confirmed_connected,
+    ]);
+    let indirect_disconnected = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 3)
+        .unwrap();
+    let confirmed_disconnected = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 4)
+        .unwrap();
+
+    assert_eq!(indirect_disconnected.paired_evidence_id, None);
+    assert_eq!(indirect_disconnected.duration_seconds, None);
+    assert_eq!(confirmed_disconnected.paired_evidence_id, Some(1));
+    assert_eq!(confirmed_disconnected.duration_seconds, Some(3 * 3600));
+}
+
+#[test]
 fn does_not_pair_connected_and_disconnected_at_same_time() {
     let mut connected = evidence(EvidenceAction::Connected, Some(1), "connected");
     connected.device_instance = Some("INSTANCE-A".to_string());

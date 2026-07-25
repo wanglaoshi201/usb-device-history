@@ -282,6 +282,11 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
         let Some(profile_id) = event.profile_id else {
             continue;
         };
+        // 只有最高可靠等级且没有冲突的直接设备身份，才能形成确定性会话。
+        // 盘符、卷等间接事件不得覆盖或关闭尚未配对的确定连接。
+        if event.confidence != Some(AssociationConfidence::Confirmed) || event.conflict.is_some() {
+            continue;
+        }
         let Some(record) = evidence_by_id
             .get(&event.evidence_id)
             .and_then(|index| evidence.get(*index))

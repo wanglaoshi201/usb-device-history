@@ -138,9 +138,10 @@ pub fn usb_profile_details(
     if let Some(conflict) = nonempty(profile.conflict.as_deref()) {
         lines.push(format!("关联冲突：{conflict}"));
     }
-    for record in evidence
+    for record in profile
+        .evidence_ids
         .iter()
-        .filter(|record| profile.evidence_ids.contains(&record.id))
+        .filter_map(|id| usb_evidence_by_id(evidence, *id))
     {
         lines.push(format!(
             "来源：{} / {}",
@@ -408,6 +409,12 @@ fn append_original_values(lines: &mut Vec<String>, evidence: &UsbEvidenceRecord)
     if let Some(warning) = nonempty(evidence.warning.as_deref()) {
         lines.push(format!("证据提示：{warning}"));
     }
+}
+
+/// 关联器输出的证据编号是从 1 开始的向量位置；不符合约定的编号不得串到其他证据。
+fn usb_evidence_by_id(evidence: &[UsbEvidenceRecord], id: u64) -> Option<&UsbEvidenceRecord> {
+    let index = usize::try_from(id.checked_sub(1)?).ok()?;
+    evidence.get(index).filter(|record| record.id == id)
 }
 
 fn nonempty(value: Option<&str>) -> Option<&str> {

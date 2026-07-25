@@ -274,12 +274,12 @@ fn profile_action_and_date_must_match_the_same_evidence() {
     let inside = Utc.with_ymd_and_hms(2026, 7, 25, 1, 2, 3).unwrap();
     let mut connected_outside =
         UsbEvidenceRecord::new(EvidenceAction::Connected, Some(outside), "source-a", "a");
-    connected_outside.id = 10;
+    connected_outside.id = 1;
     let mut seen_inside =
         UsbEvidenceRecord::new(EvidenceAction::Seen, Some(inside), "source-b", "b");
-    seen_inside.id = 11;
+    seen_inside.id = 2;
     report.evidence = vec![connected_outside, seen_inside];
-    report.profiles[0].evidence_ids = vec![10, 11];
+    report.profiles[0].evidence_ids = vec![1, 2];
     let filter = UsbDeepFilter::parse(
         "",
         "2026-07-25",
@@ -301,12 +301,12 @@ fn evidence_query_must_share_the_record_that_matches_action_and_date() {
     let inside = Utc.with_ymd_and_hms(2026, 7, 25, 1, 2, 3).unwrap();
     let mut connected =
         UsbEvidenceRecord::new(EvidenceAction::Connected, Some(inside), "source-a", "a");
-    connected.id = 10;
+    connected.id = 1;
     let mut named_source =
         UsbEvidenceRecord::new(EvidenceAction::Seen, Some(inside), "source-b", "b");
-    named_source.id = 11;
+    named_source.id = 2;
     report.evidence = vec![connected, named_source];
-    report.profiles[0].evidence_ids = vec![10, 11];
+    report.profiles[0].evidence_ids = vec![1, 2];
     let source_filter = UsbDeepFilter::parse(
         "source-b",
         "2026-07-25",
@@ -326,4 +326,34 @@ fn evidence_query_must_share_the_record_that_matches_action_and_date() {
 
     assert!(!source_filter.matches_profile(&report.profiles[0], &report.evidence));
     assert!(profile_filter.matches_profile(&report.profiles[0], &report.evidence));
+}
+
+#[test]
+fn profile_lookup_skips_invalid_and_out_of_position_evidence_ids() {
+    let mut report = sample_report();
+    report.evidence = (1..=256)
+        .map(|id| {
+            let mut record = UsbEvidenceRecord::new(
+                EvidenceAction::Seen,
+                None,
+                format!("source-{id}"),
+                format!("locator-{id}"),
+            );
+            record.id = id;
+            record
+        })
+        .collect();
+    report.evidence[0].id = 256;
+    report.evidence[0].source_name = "不应串入的来源".to_string();
+    report.evidence[255].id = 1;
+    report.profiles[0].evidence_ids = vec![2, 256, 0, u64::MAX];
+
+    let owned = UsbDeepFilter::parse("source-2", "", "", None, None).unwrap();
+    let misplaced = UsbDeepFilter::parse("不应串入的来源", "", "", None, None).unwrap();
+    let details = usb_profile_details(&report.profiles[0], &report.evidence, &report.timeline);
+
+    assert!(owned.matches_profile(&report.profiles[0], &report.evidence));
+    assert!(!misplaced.matches_profile(&report.profiles[0], &report.evidence));
+    assert!(details.contains("source-2"));
+    assert!(!details.contains("不应串入的来源"));
 }

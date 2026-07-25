@@ -59,9 +59,10 @@ impl UsbDeepFilter {
             || self.to.is_some()
             || !profile_query_matches;
         let evidence_matches = !evidence_condition_required
-            || evidence
+            || profile
+                .evidence_ids
                 .iter()
-                .filter(|record| profile.evidence_ids.contains(&record.id))
+                .filter_map(|id| evidence_by_id(evidence, *id))
                 .any(|record| {
                     self.action.is_none_or(|action| record.action == action)
                         && self.matches_date(record.time.as_ref())
@@ -104,7 +105,7 @@ impl UsbDeepFilter {
             .iter()
             .enumerate()
             .filter_map(|(index, event)| {
-                let evidence = evidence_by_id(report, event.evidence_id)?;
+                let evidence = evidence_by_id(&report.evidence, event.evidence_id)?;
                 (event.profile_id.is_some() && self.matches_timeline(evidence, event))
                     .then_some(index)
             })
@@ -118,7 +119,7 @@ impl UsbDeepFilter {
             .iter()
             .enumerate()
             .filter_map(|(index, event)| {
-                let evidence = evidence_by_id(report, event.evidence_id)?;
+                let evidence = evidence_by_id(&report.evidence, event.evidence_id)?;
                 (event.profile_id.is_none() && self.matches_unmatched(evidence, event))
                     .then_some(index)
             })
@@ -193,9 +194,8 @@ impl UsbDeepFilter {
     }
 }
 
-fn evidence_by_id(report: &UsbDeepReport, id: u64) -> Option<&UsbEvidenceRecord> {
-    id.checked_sub(1)
-        .and_then(|index| report.evidence.get(index as usize))
-        .filter(|record| record.id == id)
-        .or_else(|| report.evidence.iter().find(|record| record.id == id))
+/// 关联器保证证据编号从 1 开始并与向量位置一致；损坏的外部报告安全跳过。
+fn evidence_by_id(evidence: &[UsbEvidenceRecord], id: u64) -> Option<&UsbEvidenceRecord> {
+    let index = usize::try_from(id.checked_sub(1)?).ok()?;
+    evidence.get(index).filter(|record| record.id == id)
 }
