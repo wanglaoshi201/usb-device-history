@@ -137,7 +137,7 @@ fn fixed_rows_expose_required_columns_without_inventing_missing_values() {
 fn detail_text_keeps_source_confidence_reason_raw_values_and_limits() {
     let report = sample_report();
     let timeline = usb_timeline_details(&report.evidence[0], &report.timeline[0]);
-    let profile = usb_profile_details(&report.profiles[0], &report.evidence);
+    let profile = usb_profile_details(&report.profiles[0], &report.evidence, &report.timeline);
     let unmatched = usb_unmatched_details(&report.evidence[2], &report.timeline[2]);
     let shell = usb_timeline_details(&report.evidence[1], &report.timeline[1]);
 
@@ -152,6 +152,7 @@ fn detail_text_keeps_source_confidence_reason_raw_values_and_limits() {
     assert!(timeline.contains("设备实例路径完全一致"));
     assert!(profile.contains("DriverFrameworks"));
     assert!(profile.contains("原始时间：2026-07-25T01:02:03.000Z"));
+    assert!(profile.contains("档案归并依据：设备实例路径完全一致"));
     assert!(unmatched.contains("没有可用于设备归并的强标识"));
     assert!(shell.contains(r"E:\Evidence\report.docx"));
     assert!(shell.contains(SHELL_WARNING));
@@ -243,4 +244,86 @@ fn missing_profile_fields_use_existing_placeholders() {
         usb_profile_row_values(&profile),
         ["—", "—", "—", "未记录", "未记录", "0", "未知", "间接证据"]
     );
+    assert!(usb_profile_details(&profile, &[], &[]).contains("档案归并依据：未记录"));
+}
+
+#[test]
+fn blank_or_one_sided_vid_pid_never_produces_partial_identifiers() {
+    let report = sample_report();
+    for (vid, pid) in [
+        (Some("   ".to_string()), Some("5591".to_string())),
+        (Some("0781".to_string()), Some(String::new())),
+        (None, Some("5591".to_string())),
+    ] {
+        let mut profile = report.profiles[0].clone();
+        profile.vid = vid;
+        profile.pid = pid;
+
+        assert_eq!(usb_profile_row_values(&profile)[1], "—");
+        assert!(
+            usb_profile_details(&profile, &report.evidence, &report.timeline)
+                .contains("VID:PID：—")
+        );
+    }
+}
+
+#[test]
+fn profile_action_and_date_must_match_the_same_evidence() {
+    let mut report = sample_report();
+    let outside = Utc.with_ymd_and_hms(2026, 7, 24, 1, 2, 3).unwrap();
+    let inside = Utc.with_ymd_and_hms(2026, 7, 25, 1, 2, 3).unwrap();
+    let mut connected_outside =
+        UsbEvidenceRecord::new(EvidenceAction::Connected, Some(outside), "source-a", "a");
+    connected_outside.id = 10;
+    let mut seen_inside =
+        UsbEvidenceRecord::new(EvidenceAction::Seen, Some(inside), "source-b", "b");
+    seen_inside.id = 11;
+    report.evidence = vec![connected_outside, seen_inside];
+    report.profiles[0].evidence_ids = vec![10, 11];
+    let filter = UsbDeepFilter::parse(
+        "",
+        "2026-07-25",
+        "2026-07-25",
+        Some(EvidenceAction::Connected),
+        None,
+    )
+    .unwrap();
+
+    assert!(!filter.matches_profile(&report.profiles[0], &report.evidence));
+
+    report.evidence[0].time = Some(inside);
+    assert!(filter.matches_profile(&report.profiles[0], &report.evidence));
+}
+
+#[test]
+fn evidence_query_must_share_the_record_that_matches_action_and_date() {
+    let mut report = sample_report();
+    let inside = Utc.with_ymd_and_hms(2026, 7, 25, 1, 2, 3).unwrap();
+    let mut connected =
+        UsbEvidenceRecord::new(EvidenceAction::Connected, Some(inside), "source-a", "a");
+    connected.id = 10;
+    let mut named_source =
+        UsbEvidenceRecord::new(EvidenceAction::Seen, Some(inside), "source-b", "b");
+    named_source.id = 11;
+    report.evidence = vec![connected, named_source];
+    report.profiles[0].evidence_ids = vec![10, 11];
+    let source_filter = UsbDeepFilter::parse(
+        "source-b",
+        "2026-07-25",
+        "2026-07-25",
+        Some(EvidenceAction::Connected),
+        None,
+    )
+    .unwrap();
+    let profile_filter = UsbDeepFilter::parse(
+        "测试 U 盘",
+        "2026-07-25",
+        "2026-07-25",
+        Some(EvidenceAction::Connected),
+        None,
+    )
+    .unwrap();
+
+    assert!(!source_filter.matches_profile(&report.profiles[0], &report.evidence));
+    assert!(profile_filter.matches_profile(&report.profiles[0], &report.evidence));
 }

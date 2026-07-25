@@ -45,36 +45,29 @@ impl UsbDeepFilter {
         })
     }
 
-    /// 档案条件作用于档案字段及其证据；动作和日期必须至少命中一条关联证据。
+    /// 档案字段可直接命中查询词；证据级查询、动作和日期必须由同一条关联证据满足。
     pub fn matches_profile(
         &self,
         profile: &UsbDeviceProfile,
         evidence: &[UsbEvidenceRecord],
     ) -> bool {
-        let related: Vec<_> = evidence
-            .iter()
-            .filter(|record| profile.evidence_ids.contains(&record.id))
-            .collect();
         let row = usb_profile_row_values(profile);
-        let query_matches = self.query.is_empty()
-            || row.iter().any(|value| self.contains(value))
-            || related
+        let profile_query_matches =
+            self.query.is_empty() || row.iter().any(|value| self.contains(value));
+        let evidence_condition_required = self.action.is_some()
+            || self.from.is_some()
+            || self.to.is_some()
+            || !profile_query_matches;
+        let evidence_matches = !evidence_condition_required
+            || evidence
                 .iter()
-                .any(|record| self.matches_evidence_text(record));
-        let action_matches = self
-            .action
-            .is_none_or(|action| related.iter().any(|record| record.action == action));
-        let date_matches = if self.from.is_none() && self.to.is_none() {
-            true
-        } else {
-            related
-                .iter()
-                .any(|record| self.matches_date(record.time.as_ref()))
-        };
-        query_matches
-            && action_matches
-            && date_matches
-            && self.matches_confidence(Some(profile.highest_confidence))
+                .filter(|record| profile.evidence_ids.contains(&record.id))
+                .any(|record| {
+                    self.action.is_none_or(|action| record.action == action)
+                        && self.matches_date(record.time.as_ref())
+                        && (profile_query_matches || self.matches_evidence_text(record))
+                });
+        evidence_matches && self.matches_confidence(Some(profile.highest_confidence))
     }
 
     /// 判断一条已关联时间线证据是否满足全部筛选条件。

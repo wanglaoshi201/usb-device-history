@@ -46,13 +46,9 @@ pub fn usb_row_values(device: &UsbDevice) -> [String; 7] {
 
 /// 生成 USB 设备档案页的八个固定列；档案状态只描述最近已知连接事件。
 pub fn usb_profile_row_values(profile: &UsbDeviceProfile) -> [String; 8] {
-    let vid_pid = match (&profile.vid, &profile.pid) {
-        (Some(vid), Some(pid)) => format!("{vid}:{pid}"),
-        _ => "—".to_string(),
-    };
     [
         missing_as_dash(&profile.display_name),
-        vid_pid,
+        vid_pid_text(profile.vid.as_deref(), profile.pid.as_deref()),
         optional_as_dash(profile.serial.as_deref()),
         format_usb_time(profile.first_seen.as_ref()),
         format_usb_time(profile.last_seen.as_ref()),
@@ -106,19 +102,38 @@ pub fn usb_timeline_details(evidence: &UsbEvidenceRecord, event: &UsbTimelineEve
 }
 
 /// 生成设备档案右侧详情，不把档案存在误写成设备曾插入或文件曾打开。
-pub fn usb_profile_details(profile: &UsbDeviceProfile, evidence: &[UsbEvidenceRecord]) -> String {
+pub fn usb_profile_details(
+    profile: &UsbDeviceProfile,
+    evidence: &[UsbEvidenceRecord],
+    timeline: &[UsbTimelineEvent],
+) -> String {
+    let mut reasons = Vec::new();
+    for reason in timeline
+        .iter()
+        .filter(|event| event.profile_id == Some(profile.id))
+        .filter_map(|event| nonempty(Some(&event.association_reason)))
+    {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
     let mut lines = vec![
         format!("设备名称：{}", missing_as_dash(&profile.display_name)),
         format!(
             "VID:PID：{}",
-            match (&profile.vid, &profile.pid) {
-                (Some(vid), Some(pid)) => format!("{vid}:{pid}"),
-                _ => "—".to_string(),
-            }
+            vid_pid_text(profile.vid.as_deref(), profile.pid.as_deref())
         ),
         format!("序列号：{}", optional_as_dash(profile.serial.as_deref())),
         format!("最近已知连接状态：{}", connection_state_text(profile.state)),
         format!("最高关联可信度：{}", profile.highest_confidence.as_str()),
+        format!(
+            "档案归并依据：{}",
+            if reasons.is_empty() {
+                "未记录".to_string()
+            } else {
+                reasons.join("；")
+            }
+        ),
     ];
     if let Some(conflict) = nonempty(profile.conflict.as_deref()) {
         lines.push(format!("关联冲突：{conflict}"));
@@ -297,6 +312,13 @@ fn optional_as_dash(value: Option<&str>) -> String {
     value
         .map(missing_as_dash)
         .unwrap_or_else(|| "—".to_string())
+}
+
+fn vid_pid_text(vid: Option<&str>, pid: Option<&str>) -> String {
+    match (nonempty(vid), nonempty(pid)) {
+        (Some(vid), Some(pid)) => format!("{vid}:{pid}"),
+        _ => "—".to_string(),
+    }
 }
 
 fn format_usb_time(time: Option<&chrono::DateTime<chrono::Utc>>) -> String {
