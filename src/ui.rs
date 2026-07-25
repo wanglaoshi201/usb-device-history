@@ -90,7 +90,7 @@ pub fn run() -> Result<()> {
         let _ = SetProcessDPIAware();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: common_control_classes(),
         })
         .ok()?;
 
@@ -140,6 +140,15 @@ pub fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// 仅初始化本程序实际使用的 common-controls 类。
+///
+/// Button、Edit、Static 属于 User32 基础类，不需要 `ICC_STANDARD_CLASSES`。实机上把
+/// 该标志与 ListView/Tab 组合会令 `InitCommonControlsEx` 返回 FALSE，且
+/// `GetLastError` 仍可能是 0；FALSE 依然是初始化失败，不能当作成功继续启动。
+fn common_control_classes() -> INITCOMMONCONTROLSEX_ICC {
+    INITCOMMONCONTROLSEX_ICC(ICC_LISTVIEW_CLASSES.0 | ICC_TAB_CLASSES.0)
 }
 
 unsafe extern "system" fn window_proc(
@@ -831,18 +840,5 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::title_width;
-
-    #[test]
-    fn title_reserves_a_gap_before_admin_button_at_supported_widths() {
-        for client_width in [800, 1024] {
-            let content_x = 190;
-            let content_width = client_width - content_x - 20;
-            let title_right = content_x + title_width(content_width);
-            let admin_left = client_width - 335;
-
-            assert!(title_right <= admin_left - 10);
-        }
-    }
-}
+#[path = "../tests/support/ui_layout_unit.rs"]
+mod tests;
