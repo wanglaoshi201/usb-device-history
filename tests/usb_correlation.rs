@@ -1,0 +1,321 @@
+use chrono::{TimeZone, Utc};
+use usb_device_history::usb::correlate::correlate_evidence;
+use usb_device_history::usb::model::{AssociationConfidence, EvidenceAction, UsbEvidenceRecord};
+
+fn at(hour: u32) -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 7, 25, hour, 0, 0).unwrap()
+}
+
+fn evidence(action: EvidenceAction, hour: Option<u32>, record_id: &str) -> UsbEvidenceRecord {
+    let mut record = UsbEvidenceRecord::new(
+        action,
+        hour.map(at),
+        "测试来源",
+        format!("source-{record_id}"),
+    );
+    record.source_record_id = Some(record_id.to_string());
+    record
+}
+
+fn exact(
+    action: EvidenceAction,
+    hour: Option<u32>,
+    record_id: &str,
+    vid: &str,
+    pid: &str,
+    serial: &str,
+) -> UsbEvidenceRecord {
+    let mut record = evidence(action, hour, record_id);
+    record.vid = Some(vid.to_string());
+    record.pid = Some(pid.to_string());
+    record.serial = Some(serial.to_string());
+    record
+}
+
+#[test]
+fn keeps_different_valid_serials_as_separate_profiles() {
+    let report = correlate_evidence(vec![
+        exact(
+            EvidenceAction::Seen,
+            Some(1),
+            "a",
+            "0781",
+            "5591",
+            "SERIAL-A",
+        ),
+        exact(
+            EvidenceAction::Seen,
+            Some(2),
+            "b",
+            "0781",
+            "5591",
+            "SERIAL-B",
+        ),
+    ]);
+
+    assert_eq!(report.profiles.len(), 2);
+}
+
+#[test]
+fn leaves_drive_only_shell_access_unmatched_and_indirect() {
+    let mut shell = evidence(EvidenceAction::ShellAccess, Some(1), "shell");
+    shell.drive_letter = Some(" e: ".to_string());
+
+    let report = correlate_evidence(vec![shell]);
+
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.unmatched_evidence_ids, vec![1]);
+    assert_eq!(
+        report.timeline[0].confidence,
+        Some(AssociationConfidence::Indirect)
+    );
+}
+
+#[test]
+fn merges_inventory_and_connection_by_device_instance() {
+    let mut inventory = exact(
+        EvidenceAction::Seen,
+        Some(1),
+        "inventory",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    inventory.device_instance = Some(r"usb\vid_0781&pid_5591\serial-a".to_string());
+    let mut connected = evidence(EvidenceAction::Connected, Some(2), "connected");
+    connected.device_instance = Some(r" USB\VID_0781&PID_5591\SERIAL-A ".to_string());
+
+    let report = correlate_evidence(vec![connected, inventory]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 2);
+    assert_eq!(
+        report.profiles[0].highest_confidence,
+        AssociationConfidence::Confirmed
+    );
+}
+
+#[test]
+fn does_not_merge_same_serial_across_different_vid() {
+    let report = correlate_evidence(vec![
+        exact(EvidenceAction::Seen, Some(1), "a", "0781", "5591", "SERIAL"),
+        exact(EvidenceAction::Seen, Some(2), "b", "0951", "5591", "SERIAL"),
+    ]);
+
+    assert_eq!(report.profiles.len(), 2);
+}
+
+#[test]
+fn rejects_placeholder_serial_without_other_strong_identifier() {
+    let report = correlate_evidence(vec![exact(
+        EvidenceAction::Seen,
+        Some(1),
+        "placeholder",
+        "0781",
+        "5591",
+        "000000000000",
+    )]);
+
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.unmatched_evidence_ids, vec![1]);
+}
+
+#[test]
+fn exactly_deduplicates_identical_evidence_before_numbering() {
+    let record = exact(
+        EvidenceAction::Seen,
+        Some(1),
+        "duplicate",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+
+    let report = correlate_evidence(vec![record.clone(), record]);
+
+    assert_eq!(report.evidence.len(), 1);
+    assert_eq!(report.evidence[0].id, 1);
+}
+
+#[test]
+fn does_not_pair_disconnect_before_connect() {
+    let mut disconnected = evidence(EvidenceAction::Disconnected, Some(1), "disconnected");
+    disconnected.device_instance = Some("INSTANCE-A".to_string());
+    let mut connected = evidence(EvidenceAction::Connected, Some(2), "connected");
+    connected.device_instance = Some("INSTANCE-A".to_string());
+
+    let report = correlate_evidence(vec![connected, disconnected]);
+    let disconnected = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 1)
+        .unwrap();
+
+    assert_eq!(disconnected.paired_evidence_id, None);
+    assert_eq!(disconnected.duration_seconds, None);
+}
+
+#[test]
+fn pairs_later_disconnect_with_connected_for_same_profile() {
+    let mut connected = evidence(EvidenceAction::Connected, Some(1), "connected");
+    connected.device_instance = Some("INSTANCE-A".to_string());
+    let mut disconnected = evidence(EvidenceAction::Disconnected, Some(2), "disconnected");
+    disconnected.device_instance = Some("INSTANCE-A".to_string());
+
+    let report = correlate_evidence(vec![disconnected, connected]);
+    let disconnected = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 2)
+        .unwrap();
+
+    assert_eq!(disconnected.paired_evidence_id, Some(1));
+    assert_eq!(disconnected.duration_seconds, Some(3600));
+}
+
+#[test]
+fn indirectly_associates_drive_only_evidence_when_drive_is_unique() {
+    let mut device = exact(
+        EvidenceAction::Mounted,
+        Some(1),
+        "device",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    device.drive_letter = Some("E:".to_string());
+    let mut shell = evidence(EvidenceAction::ShellAccess, Some(2), "shell");
+    shell.drive_letter = Some(" e: ".to_string());
+
+    let report = correlate_evidence(vec![shell, device]);
+    let shell = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 2)
+        .unwrap();
+
+    assert_eq!(shell.profile_id, Some(0));
+    assert_eq!(shell.confidence, Some(AssociationConfidence::Indirect));
+    assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn leaves_drive_only_evidence_unmatched_when_drive_is_ambiguous() {
+    let mut first = exact(
+        EvidenceAction::Mounted,
+        Some(1),
+        "first",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    first.drive_letter = Some("E:".to_string());
+    let mut second = exact(
+        EvidenceAction::Mounted,
+        Some(2),
+        "second",
+        "0951",
+        "5591",
+        "SERIAL-B",
+    );
+    second.drive_letter = Some("e:".to_string());
+    let mut shell = evidence(EvidenceAction::ShellAccess, Some(3), "shell");
+    shell.drive_letter = Some("E:".to_string());
+
+    let report = correlate_evidence(vec![shell, second, first]);
+    let shell = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 3)
+        .unwrap();
+
+    assert_eq!(shell.profile_id, None);
+    assert!(report.unmatched_evidence_ids.contains(&3));
+}
+
+#[test]
+fn keeps_cross_profile_strong_alias_conflict_unmatched() {
+    let first = exact(
+        EvidenceAction::Seen,
+        Some(1),
+        "first",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    let mut second = evidence(EvidenceAction::Seen, Some(2), "second");
+    second.device_instance = Some("INSTANCE-B".to_string());
+    let mut conflict = exact(
+        EvidenceAction::Connected,
+        Some(3),
+        "conflict",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    conflict.device_instance = Some("INSTANCE-B".to_string());
+
+    let report = correlate_evidence(vec![conflict, second, first]);
+    let conflict = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 3)
+        .unwrap();
+
+    assert_eq!(conflict.profile_id, None);
+    assert!(
+        conflict
+            .association_reason
+            .contains("强标识分别指向多个设备档案")
+    );
+    assert!(conflict.conflict.is_some());
+    assert!(
+        report
+            .profiles
+            .iter()
+            .all(|profile| profile.conflict.is_some())
+    );
+}
+
+#[test]
+fn empty_short_and_ffffffffffff_serials_are_not_strong_identifiers() {
+    let report = correlate_evidence(vec![
+        exact(EvidenceAction::Seen, Some(1), "empty", "0781", "5591", ""),
+        exact(
+            EvidenceAction::Seen,
+            Some(2),
+            "short",
+            "0781",
+            "5591",
+            "ABC",
+        ),
+        exact(
+            EvidenceAction::Seen,
+            Some(3),
+            "ffff",
+            "0781",
+            "5591",
+            "FFFFFFFFFFFF",
+        ),
+    ]);
+
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.unmatched_evidence_ids.len(), 3);
+}
+
+#[test]
+fn does_not_invent_pairing_when_timestamps_are_missing() {
+    let mut connected = evidence(EvidenceAction::Connected, None, "connected");
+    connected.device_instance = Some("INSTANCE-A".to_string());
+    let mut disconnected = evidence(EvidenceAction::Disconnected, None, "disconnected");
+    disconnected.device_instance = Some("INSTANCE-A".to_string());
+
+    let report = correlate_evidence(vec![connected, disconnected]);
+
+    assert!(
+        report
+            .timeline
+            .iter()
+            .all(|event| event.paired_evidence_id.is_none() && event.duration_seconds.is_none())
+    );
+}

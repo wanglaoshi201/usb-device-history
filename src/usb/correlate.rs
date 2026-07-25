@@ -1,0 +1,445 @@
+//! 将不同来源的 USB 证据保守地归并为设备档案和时间线。
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
+
+use chrono::{DateTime, Utc};
+
+use super::model::{
+    AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbDeviceProfile,
+    UsbEvidenceRecord, UsbTimelineEvent,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DeviceKey {
+    Exact(String, String, String),
+    Instance(String),
+    Container(String),
+}
+
+#[derive(Default)]
+struct Group {
+    evidence_indices: Vec<usize>,
+    conflict: Option<String>,
+}
+
+/// 对扫描所得证据精确去重、确定性编号，并生成保守关联的设备档案。
+pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
+    let mut seen = HashSet::new();
+    let mut evidence: Vec<_> = evidence
+        .into_iter()
+        .filter(|record| seen.insert(record.clone()))
+        .collect();
+    evidence.sort_by(compare_evidence);
+    for (index, record) in evidence.iter_mut().enumerate() {
+        record.id = index as u64 + 1;
+    }
+
+    let mut owners = BTreeMap::<DeviceKey, usize>::new();
+    let mut groups = Vec::<Group>::new();
+    let mut timeline = Vec::with_capacity(evidence.len());
+
+    // 第一遍只使用强标识；一个证据跨越多个既有档案时宁可保留冲突，也不合并档案。
+    for (index, record) in evidence.iter().enumerate() {
+        let aliases = device_aliases(record);
+        let matched_profiles: BTreeSet<_> = aliases
+            .iter()
+            .filter_map(|(key, _, _)| owners.get(key).copied())
+            .collect();
+
+        let (profile_id, confidence, reason, conflict) = match matched_profiles.len() {
+            0 if aliases.is_empty() => (
+                None,
+                AssociationConfidence::Indirect,
+                "没有可用于设备归并的强标识".to_string(),
+                None,
+            ),
+            0 => {
+                let profile_id = groups.len();
+                groups.push(Group {
+                    evidence_indices: vec![index],
+                    conflict: None,
+                });
+                for (key, _, _) in &aliases {
+                    owners.insert(key.clone(), profile_id);
+                }
+                let (confidence, reason) = strongest_alias(&aliases);
+                (Some(profile_id), confidence, reason.to_string(), None)
+            }
+            1 => {
+                let profile_id = *matched_profiles.iter().next().expect("已确认仅有一个档案");
+                groups[profile_id].evidence_indices.push(index);
+                for (key, _, _) in &aliases {
+                    owners.insert(key.clone(), profile_id);
+                }
+                let (confidence, reason) = strongest_alias(&aliases);
+                (Some(profile_id), confidence, reason.to_string(), None)
+            }
+            _ => {
+                let message = "强标识分别指向多个设备档案".to_string();
+                for profile_id in matched_profiles {
+                    groups[profile_id].conflict = Some(message.clone());
+                }
+                (
+                    None,
+                    AssociationConfidence::Indirect,
+                    message.clone(),
+                    Some(message),
+                )
+            }
+        };
+
+        timeline.push(UsbTimelineEvent {
+            evidence_id: record.id,
+            profile_id,
+            confidence: Some(confidence),
+            association_reason: reason,
+            conflict,
+            paired_evidence_id: None,
+            duration_seconds: None,
+        });
+    }
+
+    // 间接标识只有在本次扫描中唯一属于一个强关联档案时才可使用。
+    let mut storage_owners = BTreeMap::new();
+    let mut volume_owners = BTreeMap::new();
+    let mut drive_owners = BTreeMap::new();
+    for (index, event) in timeline.iter().enumerate() {
+        if let Some(profile_id) = event.profile_id {
+            add_unique_owner(
+                &mut storage_owners,
+                evidence[index].storage_id.as_deref(),
+                profile_id,
+            );
+            add_unique_owner(
+                &mut volume_owners,
+                evidence[index].volume_guid.as_deref(),
+                profile_id,
+            );
+            add_unique_owner(
+                &mut drive_owners,
+                evidence[index].drive_letter.as_deref(),
+                profile_id,
+            );
+        }
+    }
+
+    for (index, event) in timeline.iter_mut().enumerate() {
+        if event.profile_id.is_some() || event.conflict.is_some() {
+            continue;
+        }
+        if let Some((profile_id, reason)) = indirect_owner(
+            &evidence[index],
+            &storage_owners,
+            &volume_owners,
+            &drive_owners,
+        ) {
+            event.profile_id = Some(profile_id);
+            event.confidence = Some(AssociationConfidence::Indirect);
+            event.association_reason = reason;
+            groups[profile_id].evidence_indices.push(index);
+        }
+    }
+
+    let profiles: Vec<_> = groups
+        .iter()
+        .enumerate()
+        .map(|(profile_id, group)| build_profile(profile_id, group, &evidence, &timeline))
+        .collect();
+
+    let evidence_by_id: HashMap<_, _> = evidence
+        .iter()
+        .enumerate()
+        .map(|(index, record)| (record.id, index))
+        .collect();
+    timeline.sort_by(|left, right| {
+        match (
+            evidence_by_id
+                .get(&left.evidence_id)
+                .and_then(|index| evidence.get(*index)),
+            evidence_by_id
+                .get(&right.evidence_id)
+                .and_then(|index| evidence.get(*index)),
+        ) {
+            (Some(left_record), Some(right_record)) => compare_evidence(left_record, right_record),
+            _ => left.evidence_id.cmp(&right.evidence_id),
+        }
+    });
+
+    // 每个档案仅保留最近一次尚未配对的连接，断开必须发生在该连接之后。
+    let mut pending = vec![None::<(u64, DateTime<Utc>)>; profiles.len()];
+    for event in &mut timeline {
+        let Some(profile_id) = event.profile_id else {
+            continue;
+        };
+        let Some(record) = evidence_by_id
+            .get(&event.evidence_id)
+            .and_then(|index| evidence.get(*index))
+        else {
+            continue;
+        };
+        match (record.action, record.time) {
+            (EvidenceAction::Connected, Some(time)) => {
+                pending[profile_id] = Some((record.id, time));
+            }
+            (EvidenceAction::Disconnected, Some(time)) => {
+                if let Some((connected_id, connected_time)) = pending[profile_id]
+                    && time >= connected_time
+                {
+                    event.paired_evidence_id = Some(connected_id);
+                    event.duration_seconds = Some((time - connected_time).num_seconds());
+                    pending[profile_id] = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let unmatched_evidence_ids = timeline
+        .iter()
+        .filter(|event| event.profile_id.is_none())
+        .map(|event| event.evidence_id)
+        .collect();
+
+    UsbDeepReport {
+        evidence,
+        profiles,
+        timeline,
+        unmatched_evidence_ids,
+    }
+}
+
+fn normalized(value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_uppercase();
+    (!value.is_empty()).then_some(value)
+}
+
+fn valid_serial(value: &str) -> Option<String> {
+    let value = normalized(value)?;
+    (value.len() >= 4 && value != "000000000000" && value != "FFFFFFFFFFFF").then_some(value)
+}
+
+fn device_aliases(
+    record: &UsbEvidenceRecord,
+) -> Vec<(DeviceKey, AssociationConfidence, &'static str)> {
+    let mut aliases = Vec::with_capacity(3);
+    if let (Some(vid), Some(pid), Some(serial)) = (
+        record.vid.as_deref().and_then(normalized),
+        record.pid.as_deref().and_then(normalized),
+        record.serial.as_deref().and_then(valid_serial),
+    ) {
+        aliases.push((
+            DeviceKey::Exact(vid, pid, serial),
+            AssociationConfidence::High,
+            "VID、PID 与有效序列号完全一致",
+        ));
+    }
+    if let Some(instance) = record.device_instance.as_deref().and_then(normalized) {
+        aliases.push((
+            DeviceKey::Instance(instance),
+            AssociationConfidence::Confirmed,
+            "设备实例完全一致",
+        ));
+    }
+    if let Some(container) = record.container_id.as_deref().and_then(normalized) {
+        aliases.push((
+            DeviceKey::Container(container),
+            AssociationConfidence::High,
+            "容器标识完全一致",
+        ));
+    }
+    aliases
+}
+
+fn strongest_alias(
+    aliases: &[(DeviceKey, AssociationConfidence, &'static str)],
+) -> (AssociationConfidence, &'static str) {
+    aliases
+        .iter()
+        .max_by_key(|(_, confidence, _)| *confidence)
+        .map(|(_, confidence, reason)| (*confidence, *reason))
+        .expect("强标识列表不能为空")
+}
+
+fn add_unique_owner(
+    owners: &mut BTreeMap<String, Option<usize>>,
+    value: Option<&str>,
+    profile_id: usize,
+) {
+    let Some(value) = value.and_then(normalized) else {
+        return;
+    };
+    match owners.entry(value) {
+        Entry::Vacant(entry) => {
+            entry.insert(Some(profile_id));
+        }
+        Entry::Occupied(mut entry) if *entry.get() != Some(profile_id) => {
+            entry.insert(None);
+        }
+        Entry::Occupied(_) => {}
+    }
+}
+
+fn indirect_owner(
+    record: &UsbEvidenceRecord,
+    storage_owners: &BTreeMap<String, Option<usize>>,
+    volume_owners: &BTreeMap<String, Option<usize>>,
+    drive_owners: &BTreeMap<String, Option<usize>>,
+) -> Option<(usize, String)> {
+    for (value, owners, label) in [
+        (record.storage_id.as_deref(), storage_owners, "存储标识"),
+        (record.volume_guid.as_deref(), volume_owners, "卷标识"),
+        (record.drive_letter.as_deref(), drive_owners, "盘符"),
+    ] {
+        let Some(value) = value.and_then(normalized) else {
+            continue;
+        };
+        match owners.get(&value) {
+            Some(Some(profile_id)) => {
+                return Some((
+                    *profile_id,
+                    format!("{label} {value} 在本次扫描中只映射到此设备"),
+                ));
+            }
+            Some(None) => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+fn build_profile(
+    profile_id: usize,
+    group: &Group,
+    evidence: &[UsbEvidenceRecord],
+    timeline: &[UsbTimelineEvent],
+) -> UsbDeviceProfile {
+    let mut indices = group.evidence_indices.clone();
+    indices.sort_unstable();
+    indices.dedup();
+
+    let display_name = first_raw_field(&indices, evidence, "设备名称")
+        .unwrap_or_else(|| "未知 USB 设备".to_string());
+    let category = first_raw_field(&indices, evidence, "设备类别");
+    let vendor_name = first_raw_field(&indices, evidence, "厂商");
+    let vid = first_identifier(&indices, evidence, |record| record.vid.as_deref());
+    let pid = first_identifier(&indices, evidence, |record| record.pid.as_deref());
+    let serial = first_identifier(&indices, evidence, |record| record.serial.as_deref());
+
+    let device_instances = sorted_identifiers(&indices, evidence, |record| {
+        record.device_instance.as_deref()
+    });
+    let container_ids =
+        sorted_identifiers(&indices, evidence, |record| record.container_id.as_deref());
+    let times: Vec<_> = indices
+        .iter()
+        .filter_map(|index| evidence[*index].time)
+        .collect();
+    let first_seen = times.iter().min().copied();
+    let last_seen = times.iter().max().copied();
+
+    let state = indices
+        .iter()
+        .filter_map(|index| {
+            let record = &evidence[*index];
+            match (record.action, record.time) {
+                (EvidenceAction::Connected, Some(time)) => {
+                    Some((time, record.id, ConnectionState::Connected))
+                }
+                (EvidenceAction::Disconnected, Some(time)) => {
+                    Some((time, record.id, ConnectionState::Disconnected))
+                }
+                _ => None,
+            }
+        })
+        .max_by_key(|(time, id, _)| (*time, *id))
+        .map(|(_, _, state)| state)
+        .unwrap_or(ConnectionState::Unknown);
+
+    let evidence_ids: Vec<_> = indices.iter().map(|index| evidence[*index].id).collect();
+    let highest_confidence = indices
+        .iter()
+        .filter_map(|index| timeline.get(*index).and_then(|event| event.confidence))
+        .max()
+        .unwrap_or(AssociationConfidence::Indirect);
+
+    UsbDeviceProfile {
+        id: profile_id,
+        display_name,
+        category,
+        vendor_name,
+        vid,
+        pid,
+        serial,
+        device_instances,
+        container_ids,
+        first_seen,
+        last_seen,
+        state,
+        highest_confidence,
+        evidence_ids,
+        conflict: group.conflict.clone(),
+    }
+}
+
+fn first_raw_field(
+    indices: &[usize],
+    evidence: &[UsbEvidenceRecord],
+    name: &str,
+) -> Option<String> {
+    indices.iter().find_map(|index| {
+        evidence[*index]
+            .raw_fields
+            .iter()
+            .find(|(key, value)| key == name && !value.trim().is_empty())
+            .map(|(_, value)| value.trim().to_string())
+    })
+}
+
+fn first_identifier<'a>(
+    indices: &[usize],
+    evidence: &'a [UsbEvidenceRecord],
+    get: impl Fn(&'a UsbEvidenceRecord) -> Option<&'a str>,
+) -> Option<String> {
+    indices
+        .iter()
+        .find_map(|index| get(&evidence[*index]).and_then(normalized))
+}
+
+fn sorted_identifiers<'a>(
+    indices: &[usize],
+    evidence: &'a [UsbEvidenceRecord],
+    get: impl Fn(&'a UsbEvidenceRecord) -> Option<&'a str>,
+) -> Vec<String> {
+    indices
+        .iter()
+        .filter_map(|index| get(&evidence[*index]).and_then(normalized))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn compare_evidence(left: &UsbEvidenceRecord, right: &UsbEvidenceRecord) -> Ordering {
+    left.time
+        .cmp(&right.time)
+        .then_with(|| left.source_locator.cmp(&right.source_locator))
+        .then_with(|| left.source_record_id.cmp(&right.source_record_id))
+        .then_with(|| left.device_instance.cmp(&right.device_instance))
+        .then_with(|| left.action.as_str().cmp(right.action.as_str()))
+        // 规定字段完全相同时继续比较剩余原始内容，避免输入顺序影响最终编号。
+        .then_with(|| left.id.cmp(&right.id))
+        .then_with(|| left.original_time.cmp(&right.original_time))
+        .then_with(|| left.vid.cmp(&right.vid))
+        .then_with(|| left.pid.cmp(&right.pid))
+        .then_with(|| left.serial.cmp(&right.serial))
+        .then_with(|| left.container_id.cmp(&right.container_id))
+        .then_with(|| left.storage_id.cmp(&right.storage_id))
+        .then_with(|| left.volume_guid.cmp(&right.volume_guid))
+        .then_with(|| left.drive_letter.cmp(&right.drive_letter))
+        .then_with(|| left.volume_label.cmp(&right.volume_label))
+        .then_with(|| left.user_sid.cmp(&right.user_sid))
+        .then_with(|| left.user_name.cmp(&right.user_name))
+        .then_with(|| left.source_name.cmp(&right.source_name))
+        .then_with(|| left.raw_fields.cmp(&right.raw_fields))
+        .then_with(|| left.warning.cmp(&right.warning))
+}
