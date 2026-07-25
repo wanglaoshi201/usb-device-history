@@ -1005,6 +1005,24 @@ fn profile_projects_only_one_unique_non_exact_serial() {
 }
 
 #[test]
+fn profile_rejects_a_generated_topology_serial_but_keeps_a_stable_serial() {
+    let mut generated = inventory_instance("generated", "INSTANCE-A", "测试 USB 设备");
+    generated.serial = Some("6&2B123ABC&0&3".to_string());
+    let generated_report = correlate_evidence(vec![generated]);
+
+    assert_eq!(generated_report.profiles[0].serial, None);
+
+    let mut stable = inventory_instance("stable", "INSTANCE-B", "测试 USB 设备");
+    stable.serial = Some(" serial-a ".to_string());
+    let stable_report = correlate_evidence(vec![stable]);
+
+    assert_eq!(
+        stable_report.profiles[0].serial.as_deref(),
+        Some("SERIAL-A")
+    );
+}
+
+#[test]
 fn profile_does_not_project_conflicting_non_exact_serials() {
     let mut first = inventory_instance("first", "INSTANCE-A", "测试 USB 设备");
     first.serial = Some("SERIAL-A".to_string());

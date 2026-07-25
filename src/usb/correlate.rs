@@ -565,7 +565,7 @@ fn is_braced_guid(value: &str) -> bool {
 
 fn valid_serial(value: &str) -> Option<String> {
     let value = normalized(value)?;
-    (value.len() >= 4 && value != "000000000000" && value != "FFFFFFFFFFFF").then_some(value)
+    crate::registry::stable_serial_from_instance(&value).and_then(|stable| normalized(&stable))
 }
 
 /// 库存来源只有在提供了可规范化的直接设备或存储身份时才是物理锚点。
