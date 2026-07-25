@@ -535,20 +535,34 @@ fn canonical_identity(value: &str) -> Option<String> {
         .filter(|storage| {
             storage.is_empty() || storage.starts_with('\\') || storage.starts_with('#')
         })
+        .map(|storage| (storage, false))
         .or_else(|| {
             value
                 .strip_prefix("SWD#WPDBUSENUM#_??_USBSTOR")
                 .filter(|storage| storage.is_empty() || storage.starts_with('#'))
+                .map(|storage| (storage, true))
         })
         .or_else(|| {
             value
                 .strip_prefix("_??_USBSTOR")
                 .filter(|storage| storage.is_empty() || storage.starts_with('#'))
+                .map(|storage| (storage, true))
         });
-    if let Some(storage) = storage {
+    if let Some((storage, remove_interface_guid)) = storage {
         let storage = storage.replace('#', "\\");
+        let mut segments: Vec<_> = storage
+            .split('\\')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        if remove_interface_guid
+            && segments
+                .last()
+                .is_some_and(|segment| is_braced_guid(segment))
+        {
+            segments.pop();
+        }
         let mut identity = "USBSTOR".to_string();
-        for segment in storage.split('\\').filter(|segment| !segment.is_empty()) {
+        for segment in segments {
             identity.push('\\');
             identity.push_str(segment);
         }

@@ -226,8 +226,10 @@ fn hash_delimited_wpd_storage_joins_an_inventory_anchor() {
     );
     let mut wpd = evidence(EvidenceAction::Seen, None, "wpd");
     wpd.source_name = "WPD".to_string();
-    wpd.storage_id =
-        Some(r"SWD#WPDBUSENUM#_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+    wpd.storage_id = Some(
+        r"SWD#WPDBUSENUM#_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A#{53F56307-B6BF-11D0-94F2-00A0C91EFB8B}"
+            .to_string(),
+    );
 
     let report = correlate_evidence(vec![wpd, anchor]);
 
@@ -244,13 +246,36 @@ fn bare_usbstor_wrapper_joins_an_inventory_anchor() {
         "测试 U 盘",
     );
     let mut support = evidence(EvidenceAction::Seen, None, "support");
-    support.storage_id = Some(r"_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A".to_string());
+    support.storage_id = Some(
+        r"_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A#{53F56307-B6BF-11D0-94F2-00A0C91EFB8B}"
+            .to_string(),
+    );
 
     let report = correlate_evidence(vec![support, anchor]);
 
     assert_eq!(report.profiles.len(), 1);
     assert_eq!(report.profiles[0].evidence_ids.len(), 2);
     assert!(report.unmatched_evidence_ids.is_empty());
+}
+
+#[test]
+fn bare_usbstor_wrapper_keeps_an_invalid_guid_tail() {
+    let anchor = inventory_storage(
+        "inventory",
+        r"USBSTOR\DISK&VEN_TEST&PROD_FLASH\SERIAL-A",
+        "测试 U 盘",
+    );
+    let mut support = evidence(EvidenceAction::Seen, None, "support");
+    support.storage_id = Some(
+        r"_??_USBSTOR#DISK&VEN_TEST&PROD_FLASH#SERIAL-A#{53F56307-B6BF-11D0-94F2-00A0C91EFB8Z}"
+            .to_string(),
+    );
+
+    let report = correlate_evidence(vec![support, anchor]);
+
+    assert_eq!(report.profiles.len(), 1);
+    assert_eq!(report.profiles[0].evidence_ids.len(), 1);
+    assert_eq!(timeline_event(&report, "support").profile_id, None);
 }
 
 #[test]
