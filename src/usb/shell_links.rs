@@ -61,7 +61,12 @@ impl ShellLinkUserScan {
             .iter()
             .filter(|error| error.kind() == io::ErrorKind::PermissionDenied)
             .count();
-        let failed = self.errors.len() - denied;
+        let missing = self
+            .errors
+            .iter()
+            .filter(|error| error.kind() == io::ErrorKind::NotFound)
+            .count();
+        let failed = self.errors.len() - denied - missing;
         let state = if failed > 0 {
             SourceState::Failed
         } else if denied > 0 {
@@ -74,7 +79,7 @@ impl ShellLinkUserScan {
             SourceState::Available
         };
         let mut detail = format!(
-            "用户 {}（{}）；{}；已保留 {} 条；错误 {}（权限不足 {denied}，读取失败 {failed}）；{}",
+            "用户 {}（{}）；{}；已保留 {} 条；错误 {}（权限不足 {denied}，已消失 {missing}，读取失败 {failed}）；{}",
             user.name,
             if user.sid.trim().is_empty() {
                 "SID未知"
@@ -114,6 +119,37 @@ pub fn drive_letter_from_target(path: &str) -> Option<String> {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/'))
     .then(|| format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+/// 按 Windows 路径语义验证用户资料路径，不依赖当前宿主的 `Path::is_absolute`。
+pub fn is_absolute_windows_profile_path(path: &Path) -> bool {
+    let normalized = path.to_string_lossy().replace('/', "\\");
+    if is_drive_absolute(&normalized) {
+        return true;
+    }
+    if let Some(extended) = normalized.strip_prefix(r"\\?\") {
+        if is_drive_absolute(extended) {
+            return true;
+        }
+        return extended
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+            && has_unc_server_and_share(&extended[4..]);
+    }
+    normalized
+        .strip_prefix(r"\\")
+        .is_some_and(has_unc_server_and_share)
+}
+
+fn is_drive_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+fn has_unc_server_and_share(path: &str) -> bool {
+    let mut parts = path.split('\\');
+    parts.next().is_some_and(|server| !server.is_empty())
+        && parts.next().is_some_and(|share| !share.is_empty())
 }
 
 /// 使用统一用户选择规则生成每个用户唯一、非递归的 `Recent` 目录。
@@ -263,6 +299,15 @@ fn collect_initialized(directories: Vec<(UserProfile, PathBuf)>) -> ShellLinkSca
 }
 
 fn scan_user(user: &UserProfile, directory: &Path) -> io::Result<ShellLinkUserScan> {
+    if !is_absolute_windows_profile_path(&user.profile_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "用户资料路径不是绝对 Windows 路径：{}",
+                user.profile_path.display()
+            ),
+        ));
+    }
     let candidates = read_recent_candidates(directory, MAX_RECENT_LINKS)?;
     let mut scan = ShellLinkUserScan {
         evidence: Vec::new(),
@@ -341,10 +386,17 @@ fn error_status(user: &UserProfile, directory: &Path, error: &io::Error) -> Sour
 }
 
 fn windows_error(context: &str, error: windows::core::Error) -> io::Error {
-    let kind = match error.code().0 as u32 {
-        0x8007_0002 | 0x8007_0003 => io::ErrorKind::NotFound,
-        0x8007_0005 => io::ErrorKind::PermissionDenied,
+    io::Error::new(
+        io_error_kind_from_hresult(error.code().0 as u32),
+        format!("{context}: {error}"),
+    )
+}
+
+/// 将 Shell Storage 与 Win32 HRESULT 统一到现有数据源错误严重性。
+pub fn io_error_kind_from_hresult(code: u32) -> io::ErrorKind {
+    match code {
+        0x8003_0002 | 0x8003_0003 | 0x8007_0002 | 0x8007_0003 => io::ErrorKind::NotFound,
+        0x8003_0005 | 0x8007_0005 => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, format!("{context}: {error}"))
+    }
 }

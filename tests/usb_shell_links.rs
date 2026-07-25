@@ -7,7 +7,8 @@ use usb_device_history::usb::correlate::correlate_evidence;
 use usb_device_history::usb::model::{AssociationConfidence, EvidenceAction};
 use usb_device_history::usb::shell_links::{
     ShellLinkUserScan, collect_recent_shell_evidence, drive_letter_from_target,
-    read_recent_candidates, recent_directories, select_newest_candidates, shell_target_to_evidence,
+    io_error_kind_from_hresult, is_absolute_windows_profile_path, read_recent_candidates,
+    recent_directories, select_newest_candidates, shell_target_to_evidence,
 };
 use usb_device_history::usb::user_artifacts::UserProfile;
 
@@ -202,6 +203,16 @@ fn source_status_prioritizes_failures_then_denials_then_truncation() {
         truncated.source_status(&profile).state,
         SourceState::Truncated
     );
+
+    let vanished_link = ShellLinkUserScan {
+        evidence: Vec::new(),
+        truncated: false,
+        errors: vec![io::Error::from(io::ErrorKind::NotFound)],
+    };
+    assert_eq!(
+        vanished_link.source_status(&profile).state,
+        SourceState::Empty
+    );
 }
 
 #[test]
@@ -267,5 +278,81 @@ fn a_bad_link_is_reported_without_aborting_the_user_scan() {
             .detail
             .as_deref()
             .is_some_and(|detail| detail.contains("bad.lnk"))
+    );
+}
+
+#[test]
+fn classifies_storage_and_win32_hresult_errors_consistently() {
+    assert_eq!(
+        io_error_kind_from_hresult(0x8003_0005),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        io_error_kind_from_hresult(0x8007_0005),
+        io::ErrorKind::PermissionDenied
+    );
+    for code in [0x8003_0002, 0x8003_0003, 0x8007_0002, 0x8007_0003] {
+        assert_eq!(io_error_kind_from_hresult(code), io::ErrorKind::NotFound);
+    }
+    assert_eq!(
+        io_error_kind_from_hresult(0x8000_4005),
+        io::ErrorKind::Other
+    );
+}
+
+#[test]
+fn recognizes_windows_absolute_profiles_without_host_path_semantics() {
+    for path in [
+        r"C:\Users\Alice",
+        "c:/Users/Alice",
+        r"\\server\profiles\Alice",
+        r"\\?\C:\Users\Alice",
+        r"\\?\UNC\server\profiles\Alice",
+    ] {
+        assert!(
+            is_absolute_windows_profile_path(std::path::Path::new(path)),
+            "{path} 应为绝对 Windows 路径"
+        );
+    }
+    for path in [
+        "",
+        r"Users\Alice",
+        r"\Users\Alice",
+        r"C:Users\Alice",
+        r"\\server",
+    ] {
+        assert!(
+            !is_absolute_windows_profile_path(std::path::Path::new(path)),
+            "{path} 不应为绝对 Windows 路径"
+        );
+    }
+}
+
+#[test]
+fn empty_profile_path_is_unavailable_without_scanning_the_working_directory() {
+    let report = collect_recent_shell_evidence(false, user("Empty", "", ""), Vec::new());
+
+    assert!(report.evidence.is_empty());
+    assert_eq!(report.sources[0].state, SourceState::Unavailable);
+    assert!(
+        report.sources[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("不是绝对 Windows 路径"))
+    );
+}
+
+#[test]
+fn relative_profile_path_is_unavailable_without_scanning_the_working_directory() {
+    let report =
+        collect_recent_shell_evidence(false, user("Relative", "", r"Users\Relative"), Vec::new());
+
+    assert!(report.evidence.is_empty());
+    assert_eq!(report.sources[0].state, SourceState::Unavailable);
+    assert!(
+        report.sources[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("不是绝对 Windows 路径"))
     );
 }
