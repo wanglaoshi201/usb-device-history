@@ -16,6 +16,9 @@ fn sample_device() -> UsbDevice {
         install_time_source: Some("setupapi.dev.log"),
         drive_letter: None,
         device_category: DeviceCategory::Storage,
+        container_id: None,
+        parent_id: None,
+        class_guid: None,
     }
 }
 

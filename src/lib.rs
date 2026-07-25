@@ -108,10 +108,18 @@ pub fn collect_usb_report() -> UsbScanReport {
     }
 
     match mounted::get_mounted_devices() {
-        Ok(mounted) => sources.push(status_from_count(
-            r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
-            mounted.len(),
-        )),
+        Ok(mounted) => sources.push(if mounted.truncated {
+            SourceStatus {
+                name: r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
+                state: SourceState::Truncated,
+                detail: Some("最多读取前 50000 个注册表值".to_string()),
+            }
+        } else {
+            status_from_count(
+                r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
+                mounted.records.len(),
+            )
+        }),
         Err(error) => sources.push(SourceStatus::from_io_error(
             r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
             &error,

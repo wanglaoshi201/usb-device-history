@@ -17,6 +17,9 @@ fn device(serial: &str) -> UsbDevice {
         install_time_source: None,
         drive_letter: None,
         device_category: DeviceCategory::Storage,
+        container_id: None,
+        parent_id: None,
+        class_guid: None,
     }
 }
 

@@ -38,6 +38,9 @@ pub struct UsbDevice {
     pub install_time_source: Option<&'static str>,
     pub drive_letter: Option<String>,
     pub device_category: DeviceCategory,
+    pub container_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub class_guid: Option<String>,
 }
 
 impl UsbDevice {
@@ -52,6 +55,12 @@ impl UsbDevice {
         let friendly_name: Option<String> = key.get_value("FriendlyName").ok();
         let device_desc: Option<String> = key.get_value("DeviceDesc").ok();
         let class: Option<String> = key.get_value("Class").ok();
+        let container_id = key.get_value("ContainerID").ok();
+        let parent_id = key
+            .get_value("ParentIdPrefix")
+            .or_else(|_| key.get_value("ParentId"))
+            .ok();
+        let class_guid = key.get_value("ClassGUID").ok();
 
         // Determine device category
         let device_category = Self::categorize(
@@ -74,6 +83,35 @@ impl UsbDevice {
             install_time_source: None,
             drive_letter: None,
             device_category,
+            container_id,
+            parent_id,
+            class_guid,
+        }
+    }
+
+    /// 构造不依赖真实注册表的库存设备，供证据转换和纯单元测试使用。
+    pub fn from_parts_for_evidence(
+        vendor_product: String,
+        serial_number: String,
+        friendly_name: Option<String>,
+    ) -> Self {
+        let (vid, pid) = parse_vid_pid(&vendor_product);
+        let vendor_name = vid.as_ref().and_then(|value| lookup_vendor(value));
+        Self {
+            vendor_product,
+            serial_number,
+            friendly_name,
+            device_desc: None,
+            vid,
+            pid,
+            vendor_name,
+            install_time: None,
+            install_time_source: None,
+            drive_letter: None,
+            device_category: DeviceCategory::Other,
+            container_id: None,
+            parent_id: None,
+            class_guid: None,
         }
     }
 
