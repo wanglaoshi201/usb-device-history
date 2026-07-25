@@ -20,6 +20,7 @@ enum DeviceKey {
 #[derive(Default)]
 struct Group {
     evidence_indices: Vec<usize>,
+    exact_key: Option<DeviceKey>,
     conflict: Option<String>,
 }
 
@@ -58,6 +59,7 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
                 let profile_id = groups.len();
                 groups.push(Group {
                     evidence_indices: vec![index],
+                    exact_key: exact_alias(&aliases),
                     conflict: None,
                 });
                 for (key, _, _) in &aliases {
@@ -68,12 +70,46 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
             }
             1 => {
                 let profile_id = *matched_profiles.iter().next().expect("已确认仅有一个档案");
-                groups[profile_id].evidence_indices.push(index);
-                for (key, _, _) in &aliases {
-                    owners.insert(key.clone(), profile_id);
+                let current_exact = exact_alias(&aliases);
+                if current_exact.is_some()
+                    && groups[profile_id].exact_key.is_some()
+                    && current_exact != groups[profile_id].exact_key
+                {
+                    // 共享实例或容器不能覆盖互斥的 VID/PID/序列号；精确身份另建档案。
+                    let message = "共享强标识对应的有效 VID、PID、序列号与已有档案冲突".to_string();
+                    groups[profile_id].conflict = Some(message.clone());
+                    let new_profile_id = groups.len();
+                    let safe_aliases: Vec<_> = aliases
+                        .iter()
+                        .filter(|(key, _, _)| !owners.contains_key(key))
+                        .cloned()
+                        .collect();
+                    let (confidence, reason) = strongest_alias(&safe_aliases);
+                    groups.push(Group {
+                        evidence_indices: vec![index],
+                        exact_key: current_exact,
+                        conflict: Some(message.clone()),
+                    });
+                    for (key, _, _) in safe_aliases {
+                        owners.insert(key, new_profile_id);
+                    }
+                    (
+                        Some(new_profile_id),
+                        confidence,
+                        format!("{reason}；共享强标识与已有档案冲突"),
+                        Some(message),
+                    )
+                } else {
+                    groups[profile_id].evidence_indices.push(index);
+                    if groups[profile_id].exact_key.is_none() {
+                        groups[profile_id].exact_key = current_exact;
+                    }
+                    for (key, _, _) in &aliases {
+                        owners.insert(key.clone(), profile_id);
+                    }
+                    let (confidence, reason) = strongest_alias(&aliases);
+                    (Some(profile_id), confidence, reason.to_string(), None)
                 }
-                let (confidence, reason) = strongest_alias(&aliases);
-                (Some(profile_id), confidence, reason.to_string(), None)
             }
             _ => {
                 let message = "强标识分别指向多个设备档案".to_string();
@@ -184,7 +220,7 @@ pub fn correlate_evidence(evidence: Vec<UsbEvidenceRecord>) -> UsbDeepReport {
             }
             (EvidenceAction::Disconnected, Some(time)) => {
                 if let Some((connected_id, connected_time)) = pending[profile_id]
-                    && time >= connected_time
+                    && time > connected_time
                 {
                     event.paired_evidence_id = Some(connected_id);
                     event.duration_seconds = Some((time - connected_time).num_seconds());
@@ -259,6 +295,12 @@ fn strongest_alias(
         .max_by_key(|(_, confidence, _)| *confidence)
         .map(|(_, confidence, reason)| (*confidence, *reason))
         .expect("强标识列表不能为空")
+}
+
+fn exact_alias(aliases: &[(DeviceKey, AssociationConfidence, &'static str)]) -> Option<DeviceKey> {
+    aliases
+        .iter()
+        .find_map(|(key, _, _)| matches!(key, DeviceKey::Exact(..)).then(|| key.clone()))
 }
 
 fn add_unique_owner(

@@ -106,6 +106,74 @@ fn does_not_merge_same_serial_across_different_vid() {
 }
 
 #[test]
+fn shared_instance_does_not_merge_different_valid_serials() {
+    let mut first = exact(
+        EvidenceAction::Seen,
+        Some(1),
+        "first",
+        "0781",
+        "5591",
+        "SERIAL-A",
+    );
+    first.device_instance = Some("SHARED-INSTANCE".to_string());
+    let mut second = exact(
+        EvidenceAction::Seen,
+        Some(2),
+        "second",
+        "0781",
+        "5591",
+        "SERIAL-B",
+    );
+    second.device_instance = Some("SHARED-INSTANCE".to_string());
+
+    let report = correlate_evidence(vec![second, first]);
+
+    assert_eq!(report.profiles.len(), 2);
+    assert!(
+        report
+            .profiles
+            .iter()
+            .all(|profile| profile.conflict.is_some())
+    );
+    assert_eq!(report.timeline[1].profile_id, Some(1));
+    assert!(report.timeline[1].conflict.is_some());
+}
+
+#[test]
+fn shared_container_does_not_merge_same_serial_across_different_vid() {
+    let mut first = exact(
+        EvidenceAction::Seen,
+        Some(1),
+        "first",
+        "0781",
+        "5591",
+        "SERIAL",
+    );
+    first.container_id = Some("SHARED-CONTAINER".to_string());
+    let mut second = exact(
+        EvidenceAction::Seen,
+        Some(2),
+        "second",
+        "0951",
+        "5591",
+        "SERIAL",
+    );
+    second.container_id = Some("SHARED-CONTAINER".to_string());
+
+    let report = correlate_evidence(vec![second, first]);
+
+    assert_eq!(report.profiles.len(), 2);
+    assert!(
+        report
+            .profiles
+            .iter()
+            .all(|profile| profile.conflict.is_some())
+    );
+    assert_eq!(report.timeline[1].profile_id, Some(1));
+    assert!(report.timeline[1].conflict.is_some());
+}
+
+#[test]
 fn rejects_placeholder_serial_without_other_strong_identifier() {
     let report = correlate_evidence(vec![exact(
         EvidenceAction::Seen,
@@ -171,6 +239,24 @@ fn pairs_later_disconnect_with_connected_for_same_profile() {
 
     assert_eq!(disconnected.paired_evidence_id, Some(1));
     assert_eq!(disconnected.duration_seconds, Some(3600));
+}
+
+#[test]
+fn does_not_pair_connected_and_disconnected_at_same_time() {
+    let mut connected = evidence(EvidenceAction::Connected, Some(1), "connected");
+    connected.device_instance = Some("INSTANCE-A".to_string());
+    let mut disconnected = evidence(EvidenceAction::Disconnected, Some(1), "disconnected");
+    disconnected.device_instance = Some("INSTANCE-A".to_string());
+
+    let report = correlate_evidence(vec![disconnected, connected]);
+    let disconnected = report
+        .timeline
+        .iter()
+        .find(|event| event.evidence_id == 2)
+        .unwrap();
+
+    assert_eq!(disconnected.paired_evidence_id, None);
+    assert_eq!(disconnected.duration_seconds, None);
 }
 
 #[test]
