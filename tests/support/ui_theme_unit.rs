@@ -69,7 +69,11 @@ fn color_constants_use_win32_bgr_colorref_encoding() {
 #[test]
 fn font_height_converts_points_to_negative_logical_pixels() {
     assert_eq!(font_height(10, 96), -13);
+    assert_eq!(font_height(10, 120), -17);
+    assert_eq!(font_height(10, 192), -27);
+    assert_eq!(font_height(15, 96), -20);
     assert_eq!(font_height(15, 144), -30);
+    assert_eq!(font_height(9, 96), -12);
     assert_eq!(font_height(u32::MAX, u32::MAX), -i32::MAX);
 }
 

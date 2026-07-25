@@ -28,7 +28,7 @@
 
 ## 3. 字体与高 DPI
 
-- 默认字体使用 Windows 7 自带的 `Microsoft YaHei UI`；
+- 默认字体使用 Windows 7 自带的 `Microsoft YaHei`；
 - 正文与表格使用 10pt；
 - 导航使用 10pt 中等字重；
 - 页面标题使用 15pt 半粗体；

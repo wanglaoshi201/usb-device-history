@@ -60,7 +60,7 @@ pub(super) fn row_background(index: usize) -> COLORREF {
 
 /// 本模块创建并独占这些 GDI 对象；窗口只借用句柄，释放统一由 `Drop` 完成。
 ///
-/// 字体或画刷创建失败会留下空句柄，调用方仍可退回控件默认资源，不阻止程序启动。
+/// 字体或画刷对象创建失败会留下空句柄，调用方仍可退回控件默认资源，不阻止程序启动。
 pub(super) struct ThemeResources {
     pub(super) metrics: UiMetrics,
     pub(super) body_font: HFONT,
@@ -123,6 +123,8 @@ fn system_dpi(window: HWND) -> u32 {
 }
 
 fn create_font(points: u32, weight: i32, dpi: u32) -> HFONT {
+    // Windows 可能把请求的字体族映射到可用字体；只有空句柄表示 GDI 对象创建失败，
+    // 不能用返回句柄判断指定字体族是否存在。
     unsafe {
         CreateFontW(
             font_height(points, dpi),
@@ -138,17 +140,18 @@ fn create_font(points: u32, weight: i32, dpi: u32) -> HFONT {
             0,
             CLEARTYPE_QUALITY.0 as u32,
             0,
-            w!("Microsoft YaHei UI"),
+            w!("Microsoft YaHei"),
         )
     }
 }
 
-/// GDI 以负高度表示字符高度；乘法先在 `u64` 中完成并饱和到有效 `i32`。
+/// GDI 以负高度表示字符高度；按 `MulDiv(point, dpi, 72)` 语义四舍五入并饱和。
 fn font_height(points: u32, dpi: u32) -> i32 {
-    let pixels = (points as u64 * dpi as u64) / 72;
-    -(pixels.min(i32::MAX as u64) as i32)
+    let product = i64::from(points).saturating_mul(i64::from(dpi));
+    let pixels = product.saturating_add(36) / 72;
+    -(pixels.min(i64::from(i32::MAX)) as i32)
 }
 
 #[cfg(test)]
 #[path = "../../tests/support/ui_theme_unit.rs"]
-mod tests;
+mod ui_theme_unit;
