@@ -1,0 +1,13 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Kernel-PnP"/>
+    <EventID>400</EventID>
+    <EventRecordID>43</EventRecordID>
+    <TimeCreated SystemTime="2026-07-25T02:03:04Z"/>
+  </System>
+  <EventData>
+    <Data Name="DeviceInstanceId">PCI\VEN_8086&amp;DEV_1234</Data>
+    <Data Name="Action">Connected</Data>
+    <Data Name="Message">USB controller related text must not change PCI classification</Data>
+  </EventData>
+</Event>

@@ -1,0 +1,12 @@
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-DriverFrameworks-UserMode"/>
+    <EventID>2003</EventID>
+    <EventRecordID>42</EventRecordID>
+    <TimeCreated SystemTime="2026-07-25T01:02:03Z"/>
+  </System>
+  <EventData>
+    <Data Name="DeviceInstanceId">USB\VID_0781&amp;PID_5591\SERIAL-A</Data>
+    <Data Name="Action">Connected</Data>
+  </EventData>
+</Event>
