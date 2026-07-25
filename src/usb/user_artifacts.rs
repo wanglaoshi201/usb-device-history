@@ -1,11 +1,20 @@
 //! 从当前用户及本机现有用户配置单元读取 MountPoints2 挂载痕迹。
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use crate::app::{SourceState, SourceStatus};
 use crate::usb::model::{EvidenceAction, UsbEvidenceRecord};
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::Globalization::{
+    CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
+};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::core::PCWSTR;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_PROCESS_APPKEY};
 
@@ -58,6 +67,19 @@ pub struct UserArtifactScanReport {
     pub sources: Vec<SourceStatus>,
 }
 
+#[derive(Debug, Default)]
+struct ProfileDiscovery {
+    profiles: Vec<UserProfile>,
+    failures: Vec<ProfileDiscoveryFailure>,
+}
+
+#[derive(Debug)]
+struct ProfileDiscoveryFailure {
+    user: UserProfile,
+    locator: String,
+    error: io::Error,
+}
+
 /// 解析盘符和常见 `Volume{GUID}` MountPoints2 子键名。
 pub fn parse_mountpoint_name(name: &str) -> Option<MountPointIdentity> {
     let bytes = name.as_bytes();
@@ -68,14 +90,7 @@ pub fn parse_mountpoint_name(name: &str) -> Option<MountPointIdentity> {
         });
     }
 
-    let lowercase = name.to_ascii_lowercase();
-    if name.starts_with("##") && !lowercase.starts_with("##?#volume{") {
-        return None;
-    }
-    let guid_start = lowercase.find("volume{")? + "volume{".len();
-    let guid_tail = &name[guid_start..];
-    let guid_end = guid_tail.find('}')?;
-    let guid = &guid_tail[..guid_end];
+    let guid = parse_volume_guid(name)?;
     is_guid(guid).then(|| MountPointIdentity {
         volume_guid: Some(format!("{{{}}}", guid.to_ascii_uppercase())),
         drive_letter: None,
@@ -120,7 +135,10 @@ where
     let mut scan = UserMountScan::default();
     for (index, name) in names.into_iter().enumerate() {
         if index == limit {
-            scan.truncated = true;
+            match name {
+                Ok(_) => scan.truncated = true,
+                Err(error) => scan.errors.push(error),
+            }
             break;
         }
         match name {
@@ -160,51 +178,89 @@ pub fn append_user_result(
 /// 选择要扫描的用户：当前用户固定第一，其他用户按 SID、路径排序并去重。
 pub fn select_user_profiles(
     include_all_users: bool,
-    current: UserProfile,
+    mut current: UserProfile,
     mut discovered: Vec<UserProfile>,
 ) -> Vec<UserProfile> {
     if !include_all_users {
         return vec![current];
     }
 
+    if current.sid.trim().is_empty()
+        && let Some(profile) = discovered.iter().find(|profile| {
+            !profile.sid.trim().is_empty()
+                && compare_windows_paths(&current.profile_path, &profile.profile_path)
+                    == Ordering::Equal
+        })
+    {
+        current.sid = profile.sid.clone();
+    }
     discovered.sort_by(|left, right| {
         left.sid
             .to_ascii_uppercase()
             .cmp(&right.sid.to_ascii_uppercase())
-            .then_with(|| {
-                normalized_path(&left.profile_path).cmp(&normalized_path(&right.profile_path))
-            })
+            .then_with(|| compare_windows_paths(&left.profile_path, &right.profile_path))
     });
     let mut seen_sids = HashSet::new();
-    let mut seen_paths = HashSet::new();
+    let mut seen_paths: Vec<Vec<u16>> = Vec::new();
     if !current.sid.trim().is_empty() {
         seen_sids.insert(current.sid.to_ascii_uppercase());
     }
-    seen_paths.insert(normalized_path(&current.profile_path));
+    seen_paths.push(normalized_path(&current.profile_path));
 
     let mut selected = vec![current];
     for profile in discovered {
         let sid = profile.sid.to_ascii_uppercase();
         let path = normalized_path(&profile.profile_path);
-        if (!sid.is_empty() && seen_sids.contains(&sid)) || seen_paths.contains(&path) {
+        if (!sid.is_empty() && seen_sids.contains(&sid))
+            || seen_paths
+                .iter()
+                .any(|seen| compare_windows_ordinal(seen, &path) == Ordering::Equal)
+        {
             continue;
         }
         if !sid.is_empty() {
             seen_sids.insert(sid);
         }
-        seen_paths.insert(path);
+        seen_paths.push(path);
         selected.push(profile);
     }
     selected
 }
 
-/// 展开 ProfileList 中常见的 `%SystemDrive%` 占位符。
-pub fn expand_profile_path(value: &str, system_drive: &str) -> PathBuf {
-    PathBuf::from(replace_ascii_case_insensitive(
-        value,
-        "%SystemDrive%",
-        system_drive,
-    ))
+/// 使用 Windows 自身规则展开 ProfileList 的 `REG_EXPAND_SZ` 环境变量。
+///
+/// 未定义变量由 `ExpandEnvironmentStringsW` 原样保留，避免猜测或丢失路径。
+pub fn expand_profile_path(value: &str) -> io::Result<PathBuf> {
+    if value.encode_utf16().any(|unit| unit == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ProfileImagePath 含内嵌 NUL",
+        ));
+    }
+    let source: Vec<u16> = OsStr::new(value)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: source 以 NUL 结尾；第一次调用只查询所需缓冲区长度。
+    let required = unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), None) };
+    if required == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u16; required as usize];
+    // SAFETY: buffer 长度来自上一调用，API 最多写入该切片长度。
+    let written = unsafe { ExpandEnvironmentStringsW(PCWSTR(source.as_ptr()), Some(&mut buffer)) };
+    if written == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if written > buffer.len() as u32 {
+        return Err(io::Error::other(
+            "环境在展开期间发生变化，目标缓冲区长度不足",
+        ));
+    }
+    let content_length = written.saturating_sub(1) as usize;
+    Ok(PathBuf::from(OsString::from_wide(
+        &buffer[..content_length],
+    )))
 }
 
 /// 返回用户配置单元文件路径，不创建文件或目录。
@@ -215,30 +271,36 @@ pub fn ntuser_dat_path(user: &UserProfile) -> PathBuf {
 /// 读取当前用户；可选顺序读取其他用户现有 NTUSER.DAT 应用配置单元。
 pub fn collect_user_mount_evidence(include_all_users: bool) -> UserArtifactScanReport {
     let current = current_user_profile();
-    let discovered = if include_all_users {
-        match discover_user_profiles() {
-            Ok(profiles) => profiles,
-            Err(error) => {
-                let mut report = UserArtifactScanReport::default();
-                append_current_user(&current, &mut report);
-                report.sources.push(SourceStatus {
-                    name: SOURCE_NAME,
-                    state: state_from_error(&error),
-                    detail: Some(format!(
-                        r"用户资料列表 HKEY_LOCAL_MACHINE\{PROFILE_LIST_PATH} 读取失败：{error}"
-                    )),
-                });
-                return report;
-            }
+    let discovery = match discover_profiles_if_requested(include_all_users, discover_user_profiles)
+    {
+        Ok(discovery) => discovery,
+        Err(error) => {
+            let mut report = UserArtifactScanReport::default();
+            append_current_user(&current, &mut report);
+            report.sources.push(SourceStatus {
+                name: SOURCE_NAME,
+                state: state_from_error(&error),
+                detail: Some(format!(
+                    r"用户资料列表 HKEY_LOCAL_MACHINE\{PROFILE_LIST_PATH} 读取失败：{error}"
+                )),
+            });
+            return report;
         }
-    } else {
-        Vec::new()
     };
-    let users = select_user_profiles(include_all_users, current, discovered);
+    let users = select_user_profiles(include_all_users, current, discovery.profiles);
     let mut report = UserArtifactScanReport::default();
 
     if let Some(current) = users.first() {
         append_current_user(current, &mut report);
+    }
+    for failure in discovery.failures {
+        report.sources.push(status_for_scan(
+            &failure.user,
+            &failure.locator,
+            0,
+            false,
+            std::slice::from_ref(&failure.error),
+        ));
     }
     for user in users.iter().skip(1) {
         append_loaded_user(user, &mut report);
@@ -254,6 +316,21 @@ fn is_guid(value: &str) -> bool {
             part.len() == length && part.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
     }) && parts.next().is_none()
+}
+
+fn parse_volume_guid(name: &str) -> Option<&str> {
+    let lowercase = name.to_ascii_lowercase();
+    let (prefix, suffix) = if lowercase.starts_with("##?#volume{") && lowercase.ends_with("}#") {
+        ("##?#volume{", "}#")
+    } else if lowercase.starts_with(r"\\?\volume{") && lowercase.ends_with(r"}\") {
+        (r"\\?\volume{", r"}\")
+    } else if lowercase.starts_with("volume{") && lowercase.ends_with('}') {
+        ("volume{", "}")
+    } else {
+        return None;
+    };
+    let guid = &name[prefix.len()..name.len() - suffix.len()];
+    (!guid.is_empty()).then_some(guid)
 }
 
 fn display_sid(user: &UserProfile) -> &str {
@@ -426,82 +503,189 @@ fn current_user_profile() -> UserProfile {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "当前用户".to_string());
-    let sid = find_sid_for_profile(&profile_path).unwrap_or_default();
     UserProfile {
-        sid,
+        // 普通模式不读取 ProfileList；SID 未知时以空值保守采集当前 HKCU。
+        sid: String::new(),
         name,
         profile_path,
     }
 }
 
-fn find_sid_for_profile(profile_path: &Path) -> Option<String> {
-    if profile_path.as_os_str().is_empty() {
-        return None;
+fn discover_profiles_if_requested<F>(
+    include_all_users: bool,
+    discover: F,
+) -> io::Result<ProfileDiscovery>
+where
+    F: FnOnce() -> io::Result<ProfileDiscovery>,
+{
+    if include_all_users {
+        discover()
+    } else {
+        Ok(ProfileDiscovery::default())
     }
-    discover_user_profiles()
-        .ok()?
-        .into_iter()
-        .find_map(|profile| {
-            (normalized_path(&profile.profile_path) == normalized_path(profile_path))
-                .then_some(profile.sid)
-        })
 }
 
-fn discover_user_profiles() -> io::Result<Vec<UserProfile>> {
+fn discover_user_profiles() -> io::Result<ProfileDiscovery> {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let root = hklm.open_subkey_with_flags(PROFILE_LIST_PATH, KEY_READ)?;
-    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-    let mut profiles = Vec::new();
+    Ok(accumulate_profile_entries(root.enum_keys(), |sid| {
+        let key = root.open_subkey_with_flags(sid, KEY_READ)?;
+        let raw_path: String = match key.get_value("ProfileImagePath") {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let profile_path = expand_profile_path(raw_path.trim())?;
+        Ok((!profile_path.as_os_str().is_empty()).then_some(profile_path))
+    }))
+}
 
-    for sid in root.enum_keys() {
-        let sid = sid?;
+fn accumulate_profile_entries<I, F>(entries: I, mut read_path: F) -> ProfileDiscovery
+where
+    I: IntoIterator<Item = io::Result<String>>,
+    F: FnMut(&str) -> io::Result<Option<PathBuf>>,
+{
+    let mut discovery = ProfileDiscovery::default();
+    for sid in entries {
+        let sid = match sid {
+            Ok(sid) => sid,
+            Err(error) => {
+                discovery.failures.push(ProfileDiscoveryFailure {
+                    user: UserProfile {
+                        sid: String::new(),
+                        name: "未知用户资料".to_string(),
+                        profile_path: PathBuf::new(),
+                    },
+                    locator: format!(r"HKEY_LOCAL_MACHINE\{PROFILE_LIST_PATH}"),
+                    error,
+                });
+                continue;
+            }
+        };
         if !sid.to_ascii_uppercase().starts_with("S-1-5-21-") {
             continue;
         }
-        let key = match root.open_subkey_with_flags(&sid, KEY_READ) {
-            Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
-            Err(error) => return Err(error),
-        };
-        let raw_path: String = match key.get_value("ProfileImagePath") {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let profile_path = expand_profile_path(raw_path.trim(), &system_drive);
-        if profile_path.as_os_str().is_empty() {
-            continue;
+        match read_path(&sid) {
+            Ok(Some(profile_path)) => {
+                let name = profile_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| sid.clone());
+                discovery.profiles.push(UserProfile {
+                    sid,
+                    name,
+                    profile_path,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => discovery.failures.push(ProfileDiscoveryFailure {
+                user: UserProfile {
+                    sid: sid.clone(),
+                    name: sid.clone(),
+                    profile_path: PathBuf::new(),
+                },
+                locator: format!(r"HKEY_LOCAL_MACHINE\{PROFILE_LIST_PATH}\{sid}"),
+                error,
+            }),
         }
-        let name = profile_path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| sid.clone());
-        profiles.push(UserProfile {
-            sid,
-            name,
-            profile_path,
-        });
     }
-    Ok(profiles)
+    discovery
 }
 
-fn normalized_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+fn normalized_path(path: &Path) -> Vec<u16> {
+    let mut units: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect();
+    while units.len() > 3 && units.last() == Some(&(b'\\' as u16)) {
+        units.pop();
+    }
+    units
 }
 
-fn replace_ascii_case_insensitive(value: &str, needle: &str, replacement: &str) -> String {
-    let lowercase = value.to_ascii_lowercase();
-    let needle = needle.to_ascii_lowercase();
-    let Some(index) = lowercase.find(&needle) else {
-        return value.to_string();
+fn compare_windows_paths(left: &Path, right: &Path) -> Ordering {
+    compare_windows_ordinal(&normalized_path(left), &normalized_path(right))
+}
+
+fn compare_windows_ordinal(left: &[u16], right: &[u16]) -> Ordering {
+    // SAFETY: 两个切片在调用期间有效；长度由 windows crate 安全转换并传给 Win32。
+    let result = unsafe { CompareStringOrdinal(left, right, BOOL(1)) };
+    if result == CSTR_LESS_THAN {
+        Ordering::Less
+    } else if result == CSTR_EQUAL {
+        Ordering::Equal
+    } else if result == CSTR_GREATER_THAN {
+        Ordering::Greater
+    } else {
+        left.cmp(right)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ProfileDiscovery, UserProfile, accumulate_profile_entries, discover_profiles_if_requested,
     };
-    format!(
-        "{}{}{}",
-        &value[..index],
-        replacement,
-        &value[index + needle.len()..]
-    )
+    use std::cell::Cell;
+    use std::io;
+    use std::path::PathBuf;
+
+    fn user(name: &str, sid: &str, path: &str) -> UserProfile {
+        UserProfile {
+            sid: sid.to_string(),
+            name: name.to_string(),
+            profile_path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn ordinary_mode_never_calls_profile_discovery() {
+        let called = Cell::new(false);
+
+        let discovery = discover_profiles_if_requested(false, || {
+            called.set(true);
+            Ok(ProfileDiscovery::default())
+        })
+        .expect("普通模式无需 ProfileList");
+
+        assert!(!called.get());
+        assert!(discovery.profiles.is_empty());
+        assert!(discovery.failures.is_empty());
+    }
+
+    #[test]
+    fn profile_entry_errors_are_isolated_and_later_users_survive() {
+        let sid1 = "S-1-5-21-100";
+        let sid2 = "S-1-5-21-200";
+        let discovery = accumulate_profile_entries(
+            vec![
+                Ok(sid1.to_string()),
+                Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                Ok(sid2.to_string()),
+            ],
+            |sid| match sid {
+                value if value == sid1 => Ok(Some(PathBuf::from(r"C:\Users\Alice"))),
+                value if value == sid2 => Err(io::Error::other("损坏的 ProfileImagePath")),
+                _ => Ok(None),
+            },
+        );
+
+        assert_eq!(
+            discovery.profiles,
+            vec![user("Alice", sid1, r"C:\Users\Alice")]
+        );
+        assert_eq!(discovery.failures.len(), 2);
+        assert_eq!(
+            discovery.failures[0].error.kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(discovery.failures[1].user.sid, sid2);
+    }
 }

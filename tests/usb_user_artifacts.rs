@@ -1,5 +1,5 @@
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use usb_device_history::app::SourceState;
 use usb_device_history::usb::model::{EvidenceAction, UsbEvidenceRecord};
@@ -47,7 +47,7 @@ fn parses_common_volume_names_and_normalizes_guid() {
         expected
     );
     assert_eq!(
-        parse_mountpoint_name("CPC#Volume{11111111-2222-3333-AAAA-BBBBBBBBBBBB}#1"),
+        parse_mountpoint_name(r"\\?\Volume{11111111-2222-3333-AAAA-BBBBBBBBBBBB}\"),
         expected
     );
 }
@@ -60,6 +60,9 @@ fn rejects_incomplete_or_unrelated_mountpoint_names() {
         "##?#Volume{11111111-2222-3333-4444-555555555555#",
         "##server#share",
         "##server#Volume{11111111-2222-3333-4444-555555555555}",
+        "junkVolume{11111111-2222-3333-4444-555555555555}",
+        "Volume{11111111-2222-3333-4444-555555555555}junk",
+        "##?#Volume{11111111-2222-3333-4444-555555555555}#junk",
         "ordinary",
         "盘",
     ] {
@@ -124,6 +127,27 @@ fn streaming_limit_distinguishes_exact_limit_from_limit_plus_one() {
     );
     assert_eq!(overflow.evidence.len(), 2);
     assert!(overflow.truncated);
+}
+
+#[test]
+fn lookahead_error_is_preserved_without_claiming_truncation() {
+    let user = user("Alice", "S-1-5-21-100", r"C:\Users\Alice");
+    let scan = scan_mountpoint_names(
+        &user,
+        "NTUSER.DAT\\MountPoints2",
+        vec![
+            Ok("E".to_string()),
+            Ok("F".to_string()),
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            Ok("G".to_string()),
+        ],
+        2,
+    );
+
+    assert_eq!(scan.evidence.len(), 2);
+    assert!(!scan.truncated);
+    assert_eq!(scan.errors.len(), 1);
+    assert_eq!(scan.source_status(&user).state, SourceState::AccessDenied);
 }
 
 #[test]
@@ -286,16 +310,58 @@ fn profile_selection_keeps_current_first_and_deduplicates_deterministically() {
 }
 
 #[test]
-fn expands_system_drive_and_builds_ntuser_path() {
+fn profile_selection_deduplicates_unicode_paths_with_windows_case_rules() {
+    let current = user("Älice", "", r"C:\Users\ÄLICE");
+    let discovered = vec![
+        user("duplicate", "S-1-5-21-100", r"c:\users\älice\\"),
+        user("Bob", "S-1-5-21-200", r"C:\Users\Bob"),
+    ];
+
+    let selected = select_user_profiles(true, current, discovered);
+
+    assert_eq!(selected[0].sid, "S-1-5-21-100");
+    assert_eq!(
+        selected
+            .into_iter()
+            .map(|profile| profile.name)
+            .collect::<Vec<_>>(),
+        vec!["Älice", "Bob"]
+    );
+}
+
+#[test]
+fn expands_any_defined_environment_variable_and_preserves_undefined_one() {
+    let temp = std::env::var_os("TEMP").expect("Windows 测试环境应提供 TEMP");
+    let expanded = expand_profile_path(r"%TEMP%\Alice").expect("环境变量展开应成功");
+    let undefined =
+        expand_profile_path(r"%USB_HISTORY_TEST_UNDEFINED%\Alice").expect("未定义变量应原样保留");
+
+    assert_eq!(expanded, PathBuf::from(temp).join("Alice"));
+    assert_eq!(
+        undefined,
+        PathBuf::from(r"%USB_HISTORY_TEST_UNDEFINED%\Alice")
+    );
+}
+
+#[test]
+fn builds_ntuser_path_from_expanded_profile_path() {
     let profile = user(
         "Alice",
         "S-1-5-21-100",
-        &expand_profile_path(r"%SystemDrive%\Users\Alice", "D:").to_string_lossy(),
+        &expand_profile_path(r"%SystemDrive%\Users\Alice")
+            .expect("系统盘变量应展开")
+            .to_string_lossy(),
     );
 
-    assert_eq!(profile.profile_path, Path::new(r"D:\Users\Alice"));
+    assert_eq!(
+        profile.profile_path,
+        PathBuf::from(format!(
+            r"{}\Users\Alice",
+            std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string())
+        ))
+    );
     assert_eq!(
         ntuser_dat_path(&profile),
-        PathBuf::from(r"D:\Users\Alice\NTUSER.DAT")
+        profile.profile_path.join("NTUSER.DAT")
     );
 }
