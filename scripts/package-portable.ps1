@@ -34,7 +34,12 @@ $hashLines = $hashes | ForEach-Object {
 }
 Set-Content -LiteralPath (Join-Path $output "SHA256SUMS.txt") -Value $hashLines -Encoding UTF8
 
-$archive = Join-Path $output "本机历史记录查看器-Win7至Win11-便携版.zip"
+# 每个提交使用独立包名，避免覆盖仍被占用的旧发布包。
+$shortSha = (& git -C $projectRoot rev-parse --short=8 HEAD).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $shortSha) {
+    throw "Unable to resolve the release commit SHA"
+}
+$archive = Join-Path $output "本机历史记录查看器-v1.0.0-Win7至Win11-便携版-$shortSha.zip"
 Compress-Archive -LiteralPath $x86Target, $x64Target, `
     (Join-Path $output "README.md"), `
     (Join-Path $output "LICENSE"), `
