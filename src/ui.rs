@@ -9,16 +9,16 @@ use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
-use crate::ScanReport;
-use crate::app::SourceState;
+use crate::app::ScanMessage;
 use crate::filter::HistoryFilter;
 use crate::presentation::{
     browser_scan_summary, network_scan_summary, source_status_text, usb_scan_summary,
 };
+use crate::{ScanReport, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
 mod tables;
 use tables::{
@@ -27,7 +27,6 @@ use tables::{
 };
 
 const WINDOW_CLASS: PCWSTR = w!("LocalHistoryViewerWindow");
-const WM_SCAN_COMPLETE: u32 = WM_APP + 1;
 
 const ID_NAV_OVERVIEW: i32 = 100;
 const ID_NAV_USB: i32 = 101;
@@ -66,8 +65,8 @@ struct WindowState {
     clear_filter: HWND,
     filter_labels: [HWND; 3],
     nav_buttons: [HWND; 5],
-    sender: Sender<ScanReport>,
-    receiver: Receiver<ScanReport>,
+    sender: Sender<ScanMessage>,
+    receiver: Receiver<ScanMessage>,
     report: Option<ScanReport>,
     filter: HistoryFilter,
     browser_indices: RefCell<Vec<usize>>,
@@ -75,6 +74,7 @@ struct WindowState {
     sort_column: usize,
     sort_ascending: bool,
     scanning: bool,
+    include_all_users: bool,
 }
 
 /// 初始化 Win32 控件并运行主窗口消息循环。
@@ -182,7 +182,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_SCAN_COMPLETE => {
             if let Some(state) = unsafe { window_state(window) } {
-                if let Ok(mut report) = state.receiver.try_recv() {
+                if let Ok(ScanMessage::Complete(mut report)) = state.receiver.try_recv() {
                     report
                         .usb
                         .devices
@@ -190,9 +190,16 @@ unsafe extern "system" fn window_proc(
                     state.scanning = false;
                     let _ = unsafe { EnableWindow(state.refresh, true) };
                     state.report = Some(report);
-                    unsafe { update_admin_button(state) };
                     unsafe { show_page(window, state, state.page) };
                 }
+            }
+            LRESULT(0)
+        }
+        WM_SCAN_PROGRESS => {
+            if let Some(state) = unsafe { window_state(window) }
+                && let Ok(ScanMessage::Progress(progress)) = state.receiver.try_recv()
+            {
+                let _ = set_text(state.status, progress);
             }
             LRESULT(0)
         }
@@ -214,6 +221,8 @@ unsafe extern "system" fn window_proc(
 
 /// 创建全部固定控件；后续页面复用同一内容区，减少窗口和状态数量。
 unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
+    // `IsUserAnAdmin` 在 Windows 7 可用；每个进程只检查一次，刷新时复用该范围。
+    let include_all_users = unsafe { IsUserAnAdmin().as_bool() };
     let nav_buttons = [
         unsafe { create_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
         unsafe { create_button(parent, ID_NAV_USB, w!("USB 设备"))? },
@@ -223,8 +232,11 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     ];
     let title = unsafe { create_static(parent, w!("USB 设备历史"))? };
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
-    let admin_rescan = unsafe { create_button(parent, ID_ADMIN_RESCAN, w!("管理员重扫"))? };
-    let _ = unsafe { ShowWindow(admin_rescan, SW_HIDE) };
+    let admin_rescan =
+        unsafe { create_button(parent, ID_ADMIN_RESCAN, w!("管理员扫描（所有用户）"))? };
+    if include_all_users {
+        let _ = unsafe { ShowWindow(admin_rescan, SW_HIDE) };
+    }
     let filter_labels = [
         unsafe { create_static(parent, w!("搜索："))? },
         unsafe { create_static(parent, w!("开始："))? },
@@ -324,6 +336,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         sort_column: 0,
         sort_ascending: true,
         scanning: false,
+        include_all_users,
     })
 }
 
@@ -452,33 +465,20 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     );
     let sender = state.sender.clone();
     let window_handle = window.0 as usize;
+    let include_all_users = state.include_all_users;
 
     thread::spawn(move || {
-        let report = crate::collect_scan_report();
-        if sender.send(report).is_ok() {
+        let report = crate::collect_scan_report_with_options(include_all_users, |progress| {
+            let window = HWND(window_handle as *mut c_void);
+            if sender.send(ScanMessage::Progress(progress)).is_ok() {
+                let _ = unsafe { PostMessageW(window, WM_SCAN_PROGRESS, WPARAM(0), LPARAM(0)) };
+            }
+        });
+        if sender.send(ScanMessage::Complete(report)).is_ok() {
             let window = HWND(window_handle as *mut c_void);
             let _ = unsafe { PostMessageW(window, WM_SCAN_COMPLETE, WPARAM(0), LPARAM(0)) };
         }
     });
-}
-
-unsafe fn update_admin_button(state: &WindowState) {
-    let Some(report) = state.report.as_ref() else {
-        return;
-    };
-    let needs_admin = report
-        .usb
-        .sources
-        .iter()
-        .chain(report.network.sources.iter())
-        .chain(report.browser.sources.iter())
-        .any(|source| source.state == SourceState::AccessDenied);
-    let _ = unsafe {
-        ShowWindow(
-            state.admin_rescan,
-            if needs_admin { SW_SHOW } else { SW_HIDE },
-        )
-    };
 }
 
 unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
@@ -594,7 +594,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     }
     let _ = unsafe { MoveWindow(state.title, content_x, 20, content_width - 250, 32, true) };
     let _ = unsafe { MoveWindow(state.refresh, width - 135, 18, 115, 32, true) };
-    let _ = unsafe { MoveWindow(state.admin_rescan, width - 265, 18, 120, 32, true) };
+    let _ = unsafe { MoveWindow(state.admin_rescan, width - 335, 18, 190, 32, true) };
     let _ = unsafe { MoveWindow(state.filter_labels[0], content_x, 63, 42, 24, true) };
     let _ = unsafe { MoveWindow(state.search, content_x + 43, 58, 190, 28, true) };
     let _ = unsafe { MoveWindow(state.filter_labels[1], content_x + 243, 63, 42, 24, true) };

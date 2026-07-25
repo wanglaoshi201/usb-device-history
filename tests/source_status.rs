@@ -3,6 +3,7 @@ use std::io;
 use chrono::Local;
 use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
 use usb_device_history::presentation::{source_status_text, usb_scan_summary};
+use usb_device_history::usb::model::UsbDeepReport;
 
 /// 缺少数据源不等于扫描失败；只有实际读取异常才标记为“部分数据”。
 #[test]
@@ -44,6 +45,7 @@ fn report_is_partial_when_any_source_failed() {
         scanned_at: Local::now(),
         devices: Vec::new(),
         current_removable_drives: Vec::new(),
+        deep: UsbDeepReport::default(),
         sources: vec![
             SourceStatus::new("注册表", SourceState::Available),
             SourceStatus::new("事件日志", SourceState::AccessDenied),

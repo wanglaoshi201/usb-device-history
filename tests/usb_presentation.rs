@@ -2,6 +2,7 @@ use chrono::{TimeZone, Utc};
 use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
 use usb_device_history::device::{DeviceCategory, UsbDevice};
 use usb_device_history::presentation::{source_status_text, usb_row_values, usb_scan_summary};
+use usb_device_history::usb::model::UsbDeepReport;
 
 fn sample_device() -> UsbDevice {
     UsbDevice {
@@ -59,6 +60,7 @@ fn summarizes_scan_counts_and_partial_state() {
             Some("U盘".to_string()),
             Some("FAT32".to_string()),
         )],
+        deep: UsbDeepReport::default(),
         sources: vec![SourceStatus::new("USB 注册表", SourceState::AccessDenied)],
     };
 

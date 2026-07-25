@@ -540,6 +540,32 @@ fn discover_user_profiles() -> io::Result<ProfileDiscovery> {
     }))
 }
 
+/// 为近期快捷方式采集复用同一套当前用户与 ProfileList 发现规则。
+///
+/// 普通模式完全不访问 ProfileList；管理员模式保留成功发现的资料，同时把逐项失败
+/// 返回给组装层记录状态，避免一个损坏资料项清空其他用户。
+pub(crate) fn profiles_for_shell_scan(
+    include_all_users: bool,
+) -> (UserProfile, Vec<UserProfile>, Vec<io::Error>) {
+    let current = current_user_profile();
+    match discover_profiles_if_requested(include_all_users, discover_user_profiles) {
+        Ok(discovery) => {
+            let errors = discovery
+                .failures
+                .into_iter()
+                .map(|failure| {
+                    io::Error::new(
+                        failure.error.kind(),
+                        format!("{}：{}", failure.locator, failure.error),
+                    )
+                })
+                .collect();
+            (current, discovery.profiles, errors)
+        }
+        Err(error) => (current, Vec::new(), vec![error]),
+    }
+}
+
 fn accumulate_profile_entries<I, F>(entries: I, mut read_path: F) -> ProfileDiscovery
 where
     I: IntoIterator<Item = io::Result<String>>,

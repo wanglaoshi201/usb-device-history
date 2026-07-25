@@ -19,11 +19,17 @@ pub mod wmi_query;
 
 use std::collections::HashMap;
 
-use app::{SourceState, SourceStatus, UsbScanReport};
+use app::UsbScanReport;
 use browser::BrowserScanReport;
 use chrono::{DateTime, Local, Utc};
 use device::UsbDevice;
 use network::NetworkScanReport;
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+/// 后台扫描完成并可读取最终报告。
+pub const WM_SCAN_COMPLETE: u32 = WM_APP + 1;
+/// 后台扫描产生一条阶段进度。
+pub const WM_SCAN_PROGRESS: u32 = WM_APP + 2;
 
 /// 一次完整扫描的结果；各采集器相互独立，失败只影响对应页面。
 #[derive(Debug, Clone)]
@@ -36,7 +42,15 @@ pub struct ScanReport {
 
 /// 顺序读取本机已有记录，避免为首版引入线程池和额外同步状态。
 pub fn collect_scan_report() -> ScanReport {
-    let usb = collect_usb_report();
+    collect_scan_report_with_options(false, |_| {})
+}
+
+/// 按调用方确认的用户范围扫描，并把 USB 阶段进度交给界面或测试。
+pub fn collect_scan_report_with_options(
+    include_all_users: bool,
+    progress: impl FnMut(&'static str),
+) -> ScanReport {
+    let usb = usb::collect_usb_report(include_all_users, progress);
     let network = network::collect_network_report();
     let browser = browser::collect_browser_report();
     ScanReport {
@@ -47,101 +61,9 @@ pub fn collect_scan_report() -> ScanReport {
     }
 }
 
-/// 读取并合并当前机器上的 USB 历史数据。
-///
-/// 每个数据源独立记录状态；单个来源失败不会丢弃其他来源已经取得的数据。
+/// 保留旧的零参数 USB 入口；默认只扫描当前用户。
 pub fn collect_usb_report() -> UsbScanReport {
-    let mut sources = Vec::new();
-    let mut devices = Vec::new();
-    append_registry_report(
-        registry::collect_registry_evidence(),
-        &mut devices,
-        &mut sources,
-    );
-
-    match setupapi::parse_setupapi_log() {
-        Ok(timestamps) => {
-            apply_install_times(&mut devices, &timestamps, "setupapi.dev.log");
-            sources.push(status_from_count(
-                r"C:\Windows\INF\setupapi.dev.log",
-                timestamps.len(),
-            ));
-        }
-        Err(error) => sources.push(SourceStatus::from_io_error(
-            r"C:\Windows\INF\setupapi.dev.log",
-            &error,
-        )),
-    }
-
-    match eventlog::get_install_timestamps() {
-        Ok(report) => {
-            apply_install_times(&mut devices, &report.timestamps, "USB 事件日志");
-            sources.push(if report.truncated {
-                SourceStatus {
-                    name: "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
-                    state: SourceState::Failed,
-                    detail: Some(
-                        "每个通道最多读取最新 5000 条候选事件，本次结果已达到上限".to_string(),
-                    ),
-                }
-            } else {
-                status_from_count(
-                    "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
-                    report.timestamps.len(),
-                )
-            });
-        }
-        Err(error) => sources.push(SourceStatus::from_io_error(
-            "USB 事件日志（DriverFrameworks-UserMode、System/Kernel-PnP）",
-            &error,
-        )),
-    }
-
-    match mounted::get_mounted_devices() {
-        Ok(mounted) => sources.push(mounted.source_status()),
-        Err(error) => sources.push(SourceStatus::from_io_error(
-            r"MountedDevices（HKLM\SYSTEM\MountedDevices）",
-            &error,
-        )),
-    }
-
-    let current_removable_drives = match wmi_query::get_removable_drives() {
-        Ok(drives) => {
-            sources.push(status_from_count("WMI 当前可移动盘", drives.len()));
-            drives
-        }
-        Err(error) => {
-            sources.push(SourceStatus::from_io_error("WMI 当前可移动盘", &error));
-            Vec::new()
-        }
-    };
-
-    UsbScanReport {
-        scanned_at: Local::now(),
-        devices: normalize_devices(devices),
-        current_removable_drives,
-        sources,
-    }
-}
-
-fn append_registry_report(
-    report: registry::RegistryEvidenceReport,
-    devices: &mut Vec<UsbDevice>,
-    sources: &mut Vec<SourceStatus>,
-) {
-    devices.extend(report.devices);
-    sources.extend(report.sources);
-}
-
-fn status_from_count(name: &'static str, count: usize) -> SourceStatus {
-    SourceStatus::new(
-        name,
-        if count == 0 {
-            SourceState::Empty
-        } else {
-            SourceState::Available
-        },
-    )
+    usb::collect_usb_report(false, |_| {})
 }
 
 /// 只在设备实例可精确匹配，或 VID/PID 在本次设备列表中唯一时归入安装时间。
@@ -256,38 +178,5 @@ fn name_quality(device: &UsbDevice) -> usize {
         1
     } else {
         name.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::append_registry_report;
-    use crate::app::{SourceState, SourceStatus};
-    use crate::device::UsbDevice;
-    use crate::registry::RegistryEvidenceReport;
-
-    #[test]
-    fn registry_report_merge_preserves_partial_source_state() {
-        let report = RegistryEvidenceReport {
-            devices: vec![UsbDevice::from_parts_for_evidence(
-                "VID_0781&PID_5591".to_string(),
-                "SERIAL-A".to_string(),
-                None,
-            )],
-            evidence: Vec::new(),
-            sources: vec![SourceStatus {
-                name: "USB 注册表设备",
-                state: SourceState::AccessDenied,
-                detail: Some("已保留 1 条，部分节点失败".to_string()),
-            }],
-        };
-        let mut devices = Vec::new();
-        let mut sources = Vec::new();
-
-        append_registry_report(report, &mut devices, &mut sources);
-
-        assert_eq!(devices.len(), 1);
-        assert_eq!(sources.len(), 1);
-        assert_eq!(sources[0].state, SourceState::AccessDenied);
     }
 }

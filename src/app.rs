@@ -1,6 +1,15 @@
 use chrono::{DateTime, Local};
 
+use crate::ScanReport;
 use crate::device::UsbDevice;
+use crate::usb::model::UsbDeepReport;
+
+/// 后台扫描线程发给窗口的消息；只传不可变进度文本或最终报告。
+#[derive(Debug, Clone)]
+pub enum ScanMessage {
+    Progress(&'static str),
+    Complete(ScanReport),
+}
 
 /// 单个数据源本次扫描的可用状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +75,7 @@ pub struct UsbScanReport {
     pub scanned_at: DateTime<Local>,
     pub devices: Vec<UsbDevice>,
     pub current_removable_drives: Vec<(String, Option<String>, Option<String>)>,
+    pub deep: UsbDeepReport,
     pub sources: Vec<SourceStatus>,
 }
 
