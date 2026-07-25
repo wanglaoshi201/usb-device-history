@@ -1,7 +1,30 @@
 use windows::Win32::UI::Controls::{ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES};
 
 use super::theme::UiMetrics;
-use super::{UiLayout, UiRect, calculate_layout, common_control_classes};
+use super::{
+    UiLayout, UiRect, calculate_layout, client_area_is_layoutable, common_control_classes,
+    minimum_track_size_fallback,
+};
+
+#[test]
+fn zero_sized_client_areas_are_not_layoutable() {
+    assert!(!client_area_is_layoutable(0, 0));
+    assert!(!client_area_is_layoutable(0, 720));
+    assert!(!client_area_is_layoutable(1024, 0));
+    assert!(client_area_is_layoutable(1, 1));
+    assert!(client_area_is_layoutable(1024, 720));
+}
+
+#[test]
+fn minimum_track_fallback_keeps_the_scaled_client_target() {
+    for dpi in [96, 144, 192] {
+        let metrics = UiMetrics::new(dpi);
+        assert_eq!(
+            minimum_track_size_fallback(metrics),
+            (metrics.scale(1024), metrics.scale(720))
+        );
+    }
+}
 
 #[test]
 fn minimum_layout_keeps_every_control_ordered_and_inside_the_client() {

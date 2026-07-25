@@ -97,6 +97,46 @@ struct UiLayout {
     status: UiRect,
 }
 
+/// 最小化过程中 Windows 会发送 0×0 客户区；该状态没有可布局内容。
+fn client_area_is_layoutable(width: i32, height: i32) -> bool {
+    width > 0 && height > 0
+}
+
+/// `AdjustWindowRectEx` 失败时的保守回退值，仍保持原先的 DPI 缩放行为。
+fn minimum_track_size_fallback(metrics: UiMetrics) -> (i32, i32) {
+    (metrics.scale(1024), metrics.scale(720))
+}
+
+/// 把目标客户区换算成无菜单主窗口的外框尺寸。
+///
+/// Windows 7 提供 `AdjustWindowRectEx`，无需也不能使用较新的逐 DPI 版本。
+fn minimum_track_size(metrics: UiMetrics) -> (i32, i32) {
+    let fallback = minimum_track_size_fallback(metrics);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: fallback.0,
+        bottom: fallback.1,
+    };
+    if unsafe {
+        AdjustWindowRectEx(
+            &mut rect,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE::default(),
+        )
+    }
+    .is_ok()
+    {
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width > 0 && height > 0 {
+            return (width, height);
+        }
+    }
+    fallback
+}
+
 /// 从系统 DPI 和客户区大小生成唯一布局；按钮是否隐藏不参与计算，管理员模式不抖动。
 fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
     let scale = |value| metrics.scale(value);
@@ -407,10 +447,11 @@ unsafe extern "system" fn window_proc(
         WM_GETMINMAXINFO => {
             if lparam.0 != 0 {
                 let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-                // Windows 7 使用进程级系统 DPI；最小跟踪尺寸也必须使用同一倍率。
+                // `ptMinTrackSize` 是外窗尺寸；先缩放目标客户区，再加上当前系统非客户区。
                 let metrics = UiMetrics::new(theme::system_dpi(HWND::default()));
-                limits.ptMinTrackSize.x = metrics.scale(1024);
-                limits.ptMinTrackSize.y = metrics.scale(720);
+                let (width, height) = minimum_track_size(metrics);
+                limits.ptMinTrackSize.x = width;
+                limits.ptMinTrackSize.y = height;
             }
             LRESULT(0)
         }
@@ -944,11 +985,13 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     if unsafe { GetClientRect(window, &mut client) }.is_err() {
         return;
     }
-    let layout = calculate_layout(
-        state.theme.metrics,
-        client.right - client.left,
-        client.bottom - client.top,
-    );
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    // 最小化的 0×0 客户区不应生成负矩形；恢复后的 WM_SIZE 会重新正常布局。
+    if !client_area_is_layoutable(width, height) {
+        return;
+    }
+    let layout = calculate_layout(state.theme.metrics, width, height);
     debug_assert!(layout.common_filters.bottom < layout.usb_filters.top);
     for (index, button) in state.nav_buttons.iter().enumerate() {
         unsafe { move_control(*button, layout.nav_buttons[index]) };
@@ -992,16 +1035,13 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
 }
 
 unsafe fn move_control(control: HWND, rect: UiRect) {
-    let _ = unsafe {
-        MoveWindow(
-            control,
-            rect.left,
-            rect.top,
-            rect.width(),
-            rect.height(),
-            true,
-        )
-    };
+    let width = rect.width();
+    let height = rect.height();
+    debug_assert!(width >= 0 && height >= 0, "negative control rectangle");
+    if width < 0 || height < 0 {
+        return;
+    }
+    let _ = unsafe { MoveWindow(control, rect.left, rect.top, width, height, true) };
 }
 
 /// 只有用户主动点击后才通过 UAC 启动同一程序；原窗口和数据不会被修改。
