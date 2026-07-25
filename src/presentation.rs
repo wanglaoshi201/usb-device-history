@@ -9,6 +9,11 @@ use crate::network::{
     NETWORK_PROFILE_CHANNEL, NLA_CHANNEL, NetworkEvent, NetworkKind, NetworkScanReport,
     WLAN_CHANNEL,
 };
+use crate::usb::model::{
+    AssociationConfidence, ConnectionState, UsbDeviceProfile, UsbEvidenceRecord, UsbTimelineEvent,
+};
+
+const USB_EVIDENCE_LIMIT: &str = "系统现有痕迹不代表完整插拔流水";
 
 /// 生成 USB 列表的七个固定列，避免 Win32 控件层重复判断缺失字段。
 pub fn usb_row_values(device: &UsbDevice) -> [String; 7] {
@@ -37,6 +42,115 @@ pub fn usb_row_values(device: &UsbDevice) -> [String; 7] {
         install_time,
         device.install_time_source.unwrap_or("未记录").to_string(),
     ]
+}
+
+/// 生成 USB 设备档案页的八个固定列；档案状态只描述最近已知连接事件。
+pub fn usb_profile_row_values(profile: &UsbDeviceProfile) -> [String; 8] {
+    let vid_pid = match (&profile.vid, &profile.pid) {
+        (Some(vid), Some(pid)) => format!("{vid}:{pid}"),
+        _ => "—".to_string(),
+    };
+    [
+        missing_as_dash(&profile.display_name),
+        vid_pid,
+        optional_as_dash(profile.serial.as_deref()),
+        format_usb_time(profile.first_seen.as_ref()),
+        format_usb_time(profile.last_seen.as_ref()),
+        profile.evidence_ids.len().to_string(),
+        connection_state_text(profile.state).to_string(),
+        profile.highest_confidence.as_str().to_string(),
+    ]
+}
+
+/// 生成 USB 证据时间线的七个固定列。
+pub fn usb_timeline_row_values(
+    evidence: &UsbEvidenceRecord,
+    event: &UsbTimelineEvent,
+) -> [String; 7] {
+    [
+        format_usb_time(evidence.time.as_ref()),
+        evidence.action.as_str().to_string(),
+        evidence_identifier(evidence),
+        evidence_user(evidence),
+        confidence_text(event.confidence).to_string(),
+        missing_as_dash(&evidence.source_name),
+        missing_as_dash(&event.association_reason),
+    ]
+}
+
+/// 生成未匹配证据页的六个固定列；精确原因由对应时间线事件在详情中展示。
+pub fn usb_unmatched_row_values(evidence: &UsbEvidenceRecord) -> [String; 6] {
+    [
+        format_usb_time(evidence.time.as_ref()),
+        evidence.action.as_str().to_string(),
+        evidence_identifier(evidence),
+        evidence_user(evidence),
+        missing_as_dash(&evidence.source_name),
+        "未能关联到设备档案（请查看详情）".to_string(),
+    ]
+}
+
+/// 生成时间线右侧详情，完整保留来源定位、原始值、关联依据和证据边界。
+pub fn usb_timeline_details(evidence: &UsbEvidenceRecord, event: &UsbTimelineEvent) -> String {
+    let mut lines = evidence_detail_lines(evidence);
+    lines.push(format!("关联可信度：{}", confidence_text(event.confidence)));
+    lines.push(format!(
+        "关联依据：{}",
+        missing_as_dash(&event.association_reason)
+    ));
+    if let Some(conflict) = nonempty(event.conflict.as_deref()) {
+        lines.push(format!("关联冲突：{conflict}"));
+    }
+    lines.push(format!("证据局限：{USB_EVIDENCE_LIMIT}"));
+    lines.join("\r\n")
+}
+
+/// 生成设备档案右侧详情，不把档案存在误写成设备曾插入或文件曾打开。
+pub fn usb_profile_details(profile: &UsbDeviceProfile, evidence: &[UsbEvidenceRecord]) -> String {
+    let mut lines = vec![
+        format!("设备名称：{}", missing_as_dash(&profile.display_name)),
+        format!(
+            "VID:PID：{}",
+            match (&profile.vid, &profile.pid) {
+                (Some(vid), Some(pid)) => format!("{vid}:{pid}"),
+                _ => "—".to_string(),
+            }
+        ),
+        format!("序列号：{}", optional_as_dash(profile.serial.as_deref())),
+        format!("最近已知连接状态：{}", connection_state_text(profile.state)),
+        format!("最高关联可信度：{}", profile.highest_confidence.as_str()),
+    ];
+    if let Some(conflict) = nonempty(profile.conflict.as_deref()) {
+        lines.push(format!("关联冲突：{conflict}"));
+    }
+    for record in evidence
+        .iter()
+        .filter(|record| profile.evidence_ids.contains(&record.id))
+    {
+        lines.push(format!(
+            "来源：{} / {}",
+            missing_as_dash(&record.source_name),
+            missing_as_dash(&record.source_locator)
+        ));
+        append_original_values(&mut lines, record);
+    }
+    lines.push(format!("证据局限：{USB_EVIDENCE_LIMIT}"));
+    lines.join("\r\n")
+}
+
+/// 生成未匹配证据详情，明确展示没有归档到设备的原因。
+pub fn usb_unmatched_details(evidence: &UsbEvidenceRecord, event: &UsbTimelineEvent) -> String {
+    let mut lines = evidence_detail_lines(evidence);
+    lines.push(format!("关联可信度：{}", confidence_text(event.confidence)));
+    lines.push(format!(
+        "未匹配原因：{}",
+        missing_as_dash(&event.association_reason)
+    ));
+    if let Some(conflict) = nonempty(event.conflict.as_deref()) {
+        lines.push(format!("关联冲突：{conflict}"));
+    }
+    lines.push(format!("证据局限：{USB_EVIDENCE_LIMIT}"));
+    lines.join("\r\n")
 }
 
 /// 生成单个数据源的用户可理解状态；底层错误保留在括号中便于排查。
@@ -177,4 +291,103 @@ fn missing_as_dash(value: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+fn optional_as_dash(value: Option<&str>) -> String {
+    value
+        .map(missing_as_dash)
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn format_usb_time(time: Option<&chrono::DateTime<chrono::Utc>>) -> String {
+    time.map(|value| {
+        value
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    })
+    .unwrap_or_else(|| "未记录".to_string())
+}
+
+fn connection_state_text(state: ConnectionState) -> &'static str {
+    match state {
+        ConnectionState::Connected => "已连接",
+        ConnectionState::Disconnected => "已断开",
+        ConnectionState::Unknown => "未知",
+    }
+}
+
+fn confidence_text(confidence: Option<AssociationConfidence>) -> &'static str {
+    confidence
+        .map(AssociationConfidence::as_str)
+        .unwrap_or("未判定")
+}
+
+fn evidence_identifier(evidence: &UsbEvidenceRecord) -> String {
+    if let Some(instance) = nonempty(evidence.device_instance.as_deref()) {
+        return instance.to_string();
+    }
+    match (
+        nonempty(evidence.vid.as_deref()),
+        nonempty(evidence.pid.as_deref()),
+        nonempty(evidence.serial.as_deref()),
+    ) {
+        (Some(vid), Some(pid), Some(serial)) => return format!("{vid}:{pid} / {serial}"),
+        (Some(vid), Some(pid), _) => return format!("{vid}:{pid}"),
+        _ => {}
+    }
+    [
+        evidence.storage_id.as_deref(),
+        evidence.volume_guid.as_deref(),
+        evidence.drive_letter.as_deref(),
+        Some(evidence.source_locator.as_str()),
+    ]
+    .into_iter()
+    .find_map(nonempty)
+    .unwrap_or("—")
+    .to_string()
+}
+
+fn evidence_user(evidence: &UsbEvidenceRecord) -> String {
+    nonempty(evidence.user_name.as_deref())
+        .or_else(|| nonempty(evidence.user_sid.as_deref()))
+        .unwrap_or("—")
+        .to_string()
+}
+
+fn evidence_detail_lines(evidence: &UsbEvidenceRecord) -> Vec<String> {
+    let mut lines = vec![
+        format!("时间：{}", format_usb_time(evidence.time.as_ref())),
+        format!("动作：{}", evidence.action.as_str()),
+        format!(
+            "来源：{} / {}",
+            missing_as_dash(&evidence.source_name),
+            missing_as_dash(&evidence.source_locator)
+        ),
+    ];
+    append_original_values(&mut lines, evidence);
+    lines
+}
+
+fn append_original_values(lines: &mut Vec<String>, evidence: &UsbEvidenceRecord) {
+    if let Some(record_id) = nonempty(evidence.source_record_id.as_deref()) {
+        lines.push(format!("来源记录号：{record_id}"));
+    }
+    if let Some(original_time) = nonempty(evidence.original_time.as_deref()) {
+        lines.push(format!("原始时间：{original_time}"));
+    }
+    for (name, value) in &evidence.raw_fields {
+        lines.push(format!(
+            "{}：{}",
+            missing_as_dash(name),
+            missing_as_dash(value)
+        ));
+    }
+    if let Some(warning) = nonempty(evidence.warning.as_deref()) {
+        lines.push(format!("证据提示：{warning}"));
+    }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }

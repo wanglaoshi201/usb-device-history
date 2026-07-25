@@ -60,7 +60,7 @@ impl HistoryFilter {
     }
 }
 
-fn parse_date(value: &str, label: &str) -> Result<Option<NaiveDate>, String> {
+pub(crate) fn parse_date(value: &str, label: &str) -> Result<Option<NaiveDate>, String> {
     let value = value.trim();
     if value.is_empty() {
         return Ok(None);
