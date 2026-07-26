@@ -11,6 +11,7 @@ pub mod mounted;
 pub mod network;
 pub mod presentation;
 pub mod registry;
+pub mod report;
 pub mod setupapi;
 pub mod system_info;
 pub mod ui;
