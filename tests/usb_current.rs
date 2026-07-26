@@ -1,6 +1,7 @@
 use usb_device_history::app::{SourceState, SourceStatus};
 use usb_device_history::usb::current::{
-    CurrentUsbDevice, deduplicate_devices, evidence_from_current, record_from_properties,
+    CurrentUsbDevice, collect_current_usb_evidence, deduplicate_devices, evidence_from_current,
+    record_from_properties,
 };
 use usb_device_history::usb::model::{
     AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbDeviceProfile,
@@ -149,4 +150,27 @@ fn current_snapshot_projects_present_not_present_and_unknown_states() {
         &SourceStatus::new("SetupAPI 当前 USB 设备", SourceState::Failed),
     );
     assert_eq!(unknown.profiles[0].state, ConnectionState::Unknown);
+}
+
+#[test]
+fn live_setupapi_snapshot_returns_a_consistent_source_state() {
+    let report = collect_current_usb_evidence();
+
+    assert!(matches!(
+        report.source.state,
+        SourceState::Available | SourceState::Empty
+    ));
+    assert_eq!(
+        report.source.state == SourceState::Available,
+        !report.evidence.is_empty()
+    );
+    assert!(report.evidence.iter().all(|record| {
+        record.action == EvidenceAction::Present
+            && record.time.is_none()
+            && record.original_time.is_none()
+            && record.device_instance.as_deref().is_some_and(|instance| {
+                let upper = instance.to_ascii_uppercase();
+                upper.starts_with(r"USB\") || upper.starts_with(r"USBSTOR\")
+            })
+    }));
 }
