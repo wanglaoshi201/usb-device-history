@@ -2,7 +2,7 @@
 pub(super) const APP_NAME: &str = "本机历史记录查看器";
 pub(super) const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 pub(super) const APP_AUTHOR: &str = "王森";
-pub(super) const APP_UPDATED: &str = "2026-07-25";
+pub(super) const APP_UPDATED: &str = "2026-07-26";
 
 pub(super) fn window_title() -> String {
     format!("{APP_NAME} {APP_VERSION}")
@@ -25,8 +25,8 @@ mod tests {
 
     #[test]
     fn title_and_about_text_use_the_release_constants() {
-        assert_eq!(APP_VERSION, "v1.0.0");
-        assert_eq!(window_title(), "本机历史记录查看器 v1.0.0");
+        assert_eq!(APP_VERSION, "v1.1.0");
+        assert_eq!(window_title(), "本机历史记录查看器 v1.1.0");
 
         let text = about_text();
         for expected in [APP_NAME, APP_VERSION, APP_AUTHOR, APP_UPDATED] {

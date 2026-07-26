@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::Local;
 use printpdf::{
     Mm, Op, ParsedFont, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Point, Pt, TextItem,
 };
@@ -59,8 +60,9 @@ pub fn export_pdf(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PDF 路径缺少文件名"))?
         .to_string_lossy();
     let checksum = format!(
-        "{sha256}  {file_name}\r\n软件版本：v{}\r\n说明：PDF 为只读文件；请重新计算 SHA-256 并与本文件首行核对。\r\n",
-        env!("CARGO_PKG_VERSION")
+        "{sha256}  {file_name}\r\n软件版本：v{}\r\n生成时间：{}\r\n说明：PDF 为只读文件；请重新计算 SHA-256 并与本文件首行核对。\r\n",
+        env!("CARGO_PKG_VERSION"),
+        Local::now().format("%Y-%m-%d %H:%M:%S")
     );
 
     let pdf_temp = temporary_path(target)?;

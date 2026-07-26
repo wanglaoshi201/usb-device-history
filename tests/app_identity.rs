@@ -8,7 +8,7 @@ fn read_text(path: &str) -> String {
 fn cargo_metadata_declares_release_identity() {
     let cargo = read_text("Cargo.toml");
 
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.0.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
     assert_eq!(env!("CARGO_PKG_AUTHORS"), "王森");
     assert!(cargo.contains("build = \"build.rs\""));
 }
@@ -21,8 +21,8 @@ fn windows_resource_declares_exact_release_identity() {
     assert!(build.contains(r#".set("ProductName", "本机历史记录查看器")"#));
     assert!(build.contains(r#".set("CompanyName", "王森")"#));
     assert!(build.contains(r#".set("LegalCopyright", "Copyright © 2026 王森")"#));
-    assert!(build.contains(r#".set("FileVersion", "1.0.0.0")"#));
-    assert!(build.contains(r#".set("ProductVersion", "1.0.0.0")"#));
+    assert!(build.contains(r#".set("FileVersion", "1.1.0.0")"#));
+    assert!(build.contains(r#".set("ProductVersion", "1.1.0.0")"#));
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn about_module_is_the_single_source_of_release_information() {
         r#"APP_NAME: &str = "本机历史记录查看器""#,
         r#"APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"))"#,
         r#"APP_AUTHOR: &str = "王森""#,
-        r#"APP_UPDATED: &str = "2026-07-25""#,
+        r#"APP_UPDATED: &str = "2026-07-26""#,
     ] {
         assert!(
             about.contains(declaration),
@@ -250,8 +250,8 @@ mod windows_binary {
         let translation = format!("{:04x}{:04x}", translation[0], translation[1]);
 
         let expected = [
-            ("FileVersion", "1.0.0.0"),
-            ("ProductVersion", "1.0.0.0"),
+            ("FileVersion", "1.1.0.0"),
+            ("ProductVersion", "1.1.0.0"),
             ("ProductName", "本机历史记录查看器"),
             ("FileDescription", "本机历史记录查看器"),
             ("CompanyName", "王森"),
