@@ -9,6 +9,7 @@ pub mod eventlog;
 pub mod filter;
 pub mod mounted;
 pub mod network;
+pub mod pdf;
 pub mod presentation;
 pub mod registry;
 pub mod report;

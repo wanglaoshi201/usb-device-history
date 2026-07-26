@@ -14,6 +14,8 @@ wmi = "0.13"
 serde = { version = "1.0", features = ["derive"] }
 chrono = "0.4"
 rusqlite = { version = "0.39", features = ["bundled"] }
+printpdf = { version = "0.12.4", default-features = false }
+sha2 = "0.10"
 
 [dependencies.windows]
 version = "0.58"

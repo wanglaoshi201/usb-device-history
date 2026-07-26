@@ -25,7 +25,7 @@ pub struct ReportLine {
 }
 
 impl ReportLine {
-    fn new(kind: ReportLineKind, text: impl Into<String>) -> Self {
+    pub fn new(kind: ReportLineKind, text: impl Into<String>) -> Self {
         Self {
             kind,
             text: text.into(),
