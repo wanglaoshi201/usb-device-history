@@ -15,7 +15,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::SS_ICON;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -46,7 +45,6 @@ const ID_NAV_BROWSER: i32 = 103;
 const ID_NAV_SOURCES: i32 = 104;
 const ID_NAV_ABOUT: i32 = 105;
 const ID_REFRESH: i32 = 200;
-const ID_ADMIN_RESCAN: i32 = 201;
 const ID_APPLY_FILTER: i32 = 202;
 const ID_CLEAR_FILTER: i32 = 203;
 const ID_SEARCH: i32 = 210;
@@ -82,7 +80,6 @@ struct UiLayout {
     nav_buttons: [UiRect; 6],
     header_icon: UiRect,
     title: UiRect,
-    admin_rescan: UiRect,
     refresh: UiRect,
     common_filters: UiRect,
     filter_labels: [UiRect; 3],
@@ -148,7 +145,7 @@ fn minimum_track_size(metrics: UiMetrics) -> (i32, i32) {
     fallback
 }
 
-/// 从系统 DPI 和客户区大小生成唯一布局；按钮是否隐藏不参与计算，管理员模式不抖动。
+/// 从系统 DPI 和客户区大小生成唯一布局。
 fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
     let scale = |value| metrics.scale(value);
     let rect = |left, top, width, height| UiRect {
@@ -170,17 +167,11 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         scale(120),
         button_height,
     );
-    let admin_rescan = rect(
-        refresh.left - margin - scale(200),
-        header_top,
-        scale(200),
-        button_height,
-    );
     let header_icon = rect(content_left, header_top + scale(2), scale(32), scale(32));
     let title = UiRect {
         left: header_icon.right + scale(12),
         top: header_top,
-        right: (admin_rescan.left - margin).max(content_left + 1),
+        right: (refresh.left - margin).max(content_left + 1),
         bottom: header_top + scale(40),
     };
 
@@ -307,7 +298,6 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         nav_buttons,
         header_icon,
         title,
-        admin_rescan,
         refresh,
         common_filters,
         filter_labels,
@@ -361,7 +351,6 @@ struct WindowState {
     about_icon_loaded: bool,
     status: HWND,
     refresh: HWND,
-    admin_rescan: HWND,
     search: HWND,
     date_from: HWND,
     date_to: HWND,
@@ -378,7 +367,6 @@ struct WindowState {
     sort_column: usize,
     sort_ascending: bool,
     scanning: bool,
-    include_all_users: bool,
 }
 
 /// 资源 ID 1 由 build.rs 嵌入；`LR_SHARED` 句柄由系统管理，不调用 `DestroyIcon`。
@@ -772,8 +760,6 @@ fn valid_brush(brush: HBRUSH, fallback: windows::Win32::Graphics::Gdi::SYS_COLOR
 
 /// 创建全部固定控件；后续页面复用同一内容区，减少窗口和状态数量。
 unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
-    // `IsUserAnAdmin` 在 Windows 7 可用；每个进程只检查一次，刷新时复用该范围。
-    let include_all_users = unsafe { IsUserAnAdmin().as_bool() };
     let theme = ThemeResources::create(parent);
     let nav_buttons = [
         unsafe { create_nav_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
@@ -798,11 +784,6 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let _ = unsafe { ShowWindow(about_icon, SW_HIDE) };
     let title = unsafe { create_static(parent, w!("USB 设备历史"))? };
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
-    let admin_rescan =
-        unsafe { create_button(parent, ID_ADMIN_RESCAN, w!("管理员扫描（所有用户）"))? };
-    if include_all_users {
-        let _ = unsafe { ShowWindow(admin_rescan, SW_HIDE) };
-    }
     let filter_labels = [
         unsafe { create_static(parent, w!("搜索："))? },
         unsafe { create_static(parent, w!("开始："))? },
@@ -911,7 +892,6 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         about_icon_loaded: about_image.is_some(),
         status,
         refresh,
-        admin_rescan,
         search,
         date_from,
         date_to,
@@ -928,7 +908,6 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         sort_column: 0,
         sort_ascending: true,
         scanning: false,
-        include_all_users,
     };
     unsafe { apply_fonts(&state) };
     Ok(state)
@@ -962,7 +941,6 @@ unsafe fn apply_fonts(state: &WindowState) {
 
     for control in [
         state.refresh,
-        state.admin_rescan,
         state.search,
         state.date_from,
         state.date_to,
@@ -1095,7 +1073,6 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32, notific
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
         ID_NAV_ABOUT => unsafe { show_page(window, state, Page::About) },
         ID_REFRESH => unsafe { start_scan(window, state) },
-        ID_ADMIN_RESCAN => unsafe { launch_elevated_copy(window) },
         ID_APPLY_FILTER => unsafe { apply_filter(window, state, true) },
         ID_CLEAR_FILTER => unsafe { clear_filter(window, state) },
         usb::ID_USB_ACTION_FILTER | usb::ID_USB_CONFIDENCE_FILTER
@@ -1169,11 +1146,10 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     let _ = set_text(state.status, &status);
     let sender = state.sender.clone();
     let window_handle = window.0 as usize;
-    let include_all_users = state.include_all_users;
 
     thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            crate::collect_scan_report_with_options(include_all_users, |progress| {
+            crate::collect_scan_report_with_options(true, |progress| {
                 let window = HWND(window_handle as *mut c_void);
                 if sender.send(ScanMessage::Progress(progress)).is_ok() {
                     let _ = unsafe { PostMessageW(window, WM_SCAN_PROGRESS, WPARAM(0), LPARAM(0)) };
@@ -1336,7 +1312,6 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
         move_control(state.header_icon, layout.header_icon);
         move_control(state.title, layout.title);
         move_control(state.refresh, layout.refresh);
-        move_control(state.admin_rescan, layout.admin_rescan);
         move_control(state.filter_labels[0], layout.filter_labels[0]);
         move_control(state.filter_labels[1], layout.filter_labels[1]);
         move_control(state.filter_labels[2], layout.filter_labels[2]);
@@ -1384,42 +1359,6 @@ unsafe fn move_control(control: HWND, rect: UiRect) {
         return;
     }
     let _ = unsafe { MoveWindow(control, rect.left, rect.top, width, height, true) };
-}
-
-/// 只有用户主动点击后才通过 UAC 启动同一程序；原窗口和数据不会被修改。
-unsafe fn launch_elevated_copy(parent: HWND) {
-    let Ok(executable) = std::env::current_exe() else {
-        let _ = unsafe {
-            MessageBoxW(
-                parent,
-                w!("无法定位当前程序。"),
-                w!("管理员重扫失败"),
-                MB_OK | MB_ICONERROR,
-            )
-        };
-        return;
-    };
-    let executable = wide(&executable.to_string_lossy());
-    let result = unsafe {
-        ShellExecuteW(
-            parent,
-            w!("runas"),
-            PCWSTR(executable.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if result.0 as isize <= 32 {
-        let _ = unsafe {
-            MessageBoxW(
-                parent,
-                w!("未能启动管理员扫描；当前普通权限结果仍然可用。"),
-                w!("管理员重扫"),
-                MB_OK | MB_ICONWARNING,
-            )
-        };
-    }
 }
 
 unsafe fn window_state(window: HWND) -> Option<&'static mut WindowState> {

@@ -35,6 +35,23 @@ fn manifest_enables_win7_dpi_and_common_controls() {
 }
 
 #[test]
+fn application_requests_administrator_before_opening_the_ui() {
+    let manifest = read_text("assets/app.manifest");
+    let main = read_text("src/main.rs");
+    let elevation = read_text("src/elevation.rs");
+    let ui = read_text("src/ui.rs");
+
+    // 测试程序也会链接应用资源，因此清单保持不提权，由正式入口主动请求 UAC。
+    assert!(manifest.contains(r#"level="asInvoker""#));
+    assert!(main.contains("elevation::ensure_administrator()"));
+    assert!(elevation.contains("IsUserAnAdmin"));
+    assert!(elevation.contains(r#"w!("runas")"#));
+    for removed in ["ID_ADMIN_RESCAN", "launch_elevated_copy"] {
+        assert!(!ui.contains(removed), "仍保留旧的二次提权路径：{removed}");
+    }
+}
+
+#[test]
 fn icon_contains_every_required_size() {
     let bytes = fs::read("assets/app.ico").expect("无法读取 assets/app.ico");
     assert!(bytes.len() >= 6, "ICO 文件头不完整");

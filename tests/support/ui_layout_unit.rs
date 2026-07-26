@@ -31,7 +31,7 @@ fn minimum_layout_keeps_every_control_ordered_and_inside_the_client() {
     let metrics = UiMetrics::new(96);
     let layout = calculate_layout(metrics, 1024, 720);
 
-    assert!(layout.title.right <= layout.admin_rescan.left - 10);
+    assert!(layout.title.right <= layout.refresh.left - 10);
     assert!(layout.common_filters.bottom < layout.usb_filters.top);
     assert!(layout.usb_filters.bottom < layout.usb_tabs.top);
     assert!(layout.usb_tabs.bottom <= layout.usb_details.top);
@@ -68,21 +68,10 @@ fn high_dpi_layout_scales_the_same_logical_geometry() {
         {
             assert_eq!(actual, scale_rect(metrics, expected));
         }
-        assert!(layout.title.right <= layout.admin_rescan.left - metrics.scale(10));
+        assert!(layout.title.right <= layout.refresh.left - metrics.scale(10));
         assert!(layout.usb_list.bottom <= layout.usb_details.top);
         assert!(layout.usb_details.bottom < layout.status.top);
     }
-}
-
-#[test]
-fn administrator_button_visibility_does_not_change_reserved_layout() {
-    // 可见性由 `ShowWindow` 控制，不进入纯布局函数，因此提升前后安全宽度完全一致。
-    let visible = calculate_layout(UiMetrics::new(96), 1024, 720);
-    let hidden = calculate_layout(UiMetrics::new(96), 1024, 720);
-
-    assert_eq!(visible.title, hidden.title);
-    assert_eq!(visible.admin_rescan, hidden.admin_rescan);
-    assert_eq!(visible.refresh, hidden.refresh);
 }
 
 #[test]
@@ -161,7 +150,6 @@ fn layout_rects(layout: &UiLayout) -> Vec<UiRect> {
     rects.extend([
         layout.header_icon,
         layout.title,
-        layout.admin_rescan,
         layout.refresh,
         layout.common_filters,
         layout.filter_labels[0],
