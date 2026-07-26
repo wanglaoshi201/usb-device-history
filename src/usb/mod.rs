@@ -1,6 +1,7 @@
 //! USB 历史证据的统一模型。
 
 pub mod correlate;
+pub mod current;
 pub mod filter;
 pub mod model;
 pub mod shell_links;
@@ -16,7 +17,8 @@ use correlate::correlate_evidence;
 use model::{UsbDeepReport, UsbEvidenceRecord};
 
 /// USB 深度扫描的固定阶段；UI 只显示文本，不参与采集逻辑。
-pub const USB_SCAN_STAGES: [&str; 6] = [
+pub const USB_SCAN_STAGES: [&str; 7] = [
+    "正在枚举当前在线 USB 设备……",
     "正在读取 USB 设备注册表……",
     "正在读取 SetupAPI 安装日志……",
     "正在读取 USB 事件日志……",
@@ -46,6 +48,11 @@ pub fn collect_usb_report(
     let mut parts = Vec::new();
 
     progress(USB_SCAN_STAGES[0]);
+    let current_report = current::collect_current_usb_evidence();
+    let current_source = current_report.source.clone();
+    parts.push((current_report.source, current_report.evidence));
+
+    progress(USB_SCAN_STAGES[1]);
     let registry_report = registry::collect_registry_evidence();
     let mut devices = registry_report.devices;
     append_collector(
@@ -55,7 +62,7 @@ pub fn collect_usb_report(
         registry_report.evidence,
     );
 
-    progress(USB_SCAN_STAGES[1]);
+    progress(USB_SCAN_STAGES[2]);
     let setupapi_report = setupapi::collect_setupapi_evidence();
     let setupapi_times = setupapi_install_times(&setupapi_report.evidence);
     append_collector(
@@ -65,7 +72,7 @@ pub fn collect_usb_report(
         setupapi_report.evidence,
     );
 
-    progress(USB_SCAN_STAGES[2]);
+    progress(USB_SCAN_STAGES[3]);
     let event_report = eventlog::collect_usb_event_evidence();
     let event_times = event_install_times(&event_report.evidence);
     append_collector(
@@ -75,7 +82,7 @@ pub fn collect_usb_report(
         event_report.evidence,
     );
 
-    progress(USB_SCAN_STAGES[3]);
+    progress(USB_SCAN_STAGES[4]);
     match mounted::get_mounted_devices() {
         Ok(report) => {
             let status = report.source_status();
@@ -99,7 +106,7 @@ pub fn collect_usb_report(
         user_report.evidence,
     );
 
-    progress(USB_SCAN_STAGES[4]);
+    progress(USB_SCAN_STAGES[5]);
     let (current, discovered, profile_errors) =
         user_artifacts::profiles_for_shell_scan(include_all_users);
     let mut shell_report =
@@ -134,8 +141,9 @@ pub fn collect_usb_report(
         }
     };
 
-    progress(USB_SCAN_STAGES[5]);
-    let (deep, sources) = assemble_evidence(parts);
+    progress(USB_SCAN_STAGES[6]);
+    let (mut deep, sources) = assemble_evidence(parts);
+    current::project_profile_states(&mut deep, &current_source);
     crate::apply_install_times(&mut devices, &setupapi_times, "SetupAPI 设备安装日志");
     crate::apply_install_times(&mut devices, &event_times, "USB 事件日志");
 

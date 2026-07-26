@@ -355,6 +355,8 @@ fn format_usb_time(time: Option<&chrono::DateTime<chrono::Utc>>) -> String {
 
 fn connection_state_text(state: ConnectionState) -> &'static str {
     match state {
+        ConnectionState::Present => "当前在线",
+        ConnectionState::NotPresent => "当前未检测到",
         ConnectionState::Connected => "已连接",
         ConnectionState::Disconnected => "已断开",
         ConnectionState::Unknown => "未知",

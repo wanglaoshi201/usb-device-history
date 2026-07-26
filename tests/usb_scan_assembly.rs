@@ -134,6 +134,7 @@ fn exposes_the_exact_usb_progress_sequence() {
     assert_eq!(
         USB_SCAN_STAGES,
         [
+            "正在枚举当前在线 USB 设备……",
             "正在读取 USB 设备注册表……",
             "正在读取 SetupAPI 安装日志……",
             "正在读取 USB 事件日志……",

@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 /// 证据所描述的 USB 生命周期动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EvidenceAction {
+    Present,
     Installed,
     Connected,
     Disconnected,
@@ -17,6 +18,7 @@ impl EvidenceAction {
     /// 返回供界面显示的动作名称。
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Present => "当前在线",
             Self::Installed => "安装",
             Self::Connected => "连接",
             Self::Disconnected => "断开",
@@ -124,6 +126,8 @@ impl UsbEvidenceRecord {
 /// 最近已知的 USB 连接状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
+    Present,
+    NotPresent,
     Connected,
     Disconnected,
     Unknown,

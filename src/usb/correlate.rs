@@ -612,7 +612,13 @@ fn is_inventory_record(record: &UsbEvidenceRecord) -> bool {
 
 /// 只有直接库存、容器标识或完整 VID/PID/有效序列号能够独立建立档案。
 fn is_profile_anchor(record: &UsbEvidenceRecord) -> bool {
-    is_inventory_record(record)
+    (record.action == EvidenceAction::Present
+        && record
+            .device_instance
+            .as_deref()
+            .and_then(canonical_identity)
+            .is_some())
+        || is_inventory_record(record)
         || record
             .container_id
             .as_deref()
