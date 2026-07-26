@@ -1238,9 +1238,10 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                 .as_ref()
                 .map(|report| {
                     let source_lines = report
-                        .usb
+                        .system
                         .sources
                         .iter()
+                        .chain(report.usb.sources.iter())
                         .chain(report.network.sources.iter())
                         .chain(report.browser.sources.iter())
                         .map(source_status_text)

@@ -308,8 +308,10 @@ pub(super) unsafe fn render_source_details(state: &WindowState, report: &ScanRep
             report.scanned_at.format("%Y-%m-%d %H:%M:%S")
         ),
         String::new(),
-        "USB 数据源".to_string(),
+        "系统与硬件信息数据源".to_string(),
     ];
+    lines.extend(report.system.sources.iter().map(source_status_text));
+    lines.extend([String::new(), "USB 数据源".to_string()]);
     lines.extend(report.usb.sources.iter().map(source_status_text));
     lines.push(String::new());
     lines.push("网络数据源".to_string());

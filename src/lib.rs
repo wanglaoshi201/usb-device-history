@@ -12,6 +12,7 @@ pub mod network;
 pub mod presentation;
 pub mod registry;
 pub mod setupapi;
+pub mod system_info;
 pub mod ui;
 pub mod usb;
 pub mod vendors;
@@ -24,6 +25,7 @@ use browser::BrowserScanReport;
 use chrono::{DateTime, Local, Utc};
 use device::UsbDevice;
 use network::NetworkScanReport;
+use system_info::SystemInfoReport;
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// 后台扫描完成并可读取最终报告。
@@ -35,6 +37,7 @@ pub const WM_SCAN_PROGRESS: u32 = WM_APP + 2;
 #[derive(Debug, Clone)]
 pub struct ScanReport {
     pub scanned_at: DateTime<Local>,
+    pub system: SystemInfoReport,
     pub usb: UsbScanReport,
     pub network: NetworkScanReport,
     pub browser: BrowserScanReport,
@@ -50,11 +53,13 @@ pub fn collect_scan_report_with_options(
     include_all_users: bool,
     progress: impl FnMut(&'static str),
 ) -> ScanReport {
+    let system = system_info::collect_system_info();
     let usb = usb::collect_usb_report(include_all_users, progress);
     let network = network::collect_network_report();
     let browser = browser::collect_browser_report();
     ScanReport {
         scanned_at: Local::now(),
+        system,
         usb,
         network,
         browser,
