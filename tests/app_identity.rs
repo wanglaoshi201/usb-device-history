@@ -132,9 +132,13 @@ fn about_module_is_the_single_source_of_release_information() {
 #[test]
 fn about_text_covers_features_read_only_principle_and_evidence_limits() {
     let about = read_text("src/ui/about.rs");
+    let ui = read_text("src/ui.rs");
 
     for expected in [
         "USB 设备痕迹",
+        "计算机与硬件信息",
+        "PDF",
+        "SHA-256",
         "证据时间线",
         "有线与无线网络记录",
         "IE、Chrome、Edge、Firefox",
@@ -148,6 +152,8 @@ fn about_text_covers_features_read_only_principle_and_evidence_limits() {
     ] {
         assert!(about.contains(expected), "关于页缺少说明：{expected}");
     }
+    assert!(ui.contains("ID_NAV_SYSTEM"));
+    assert!(ui.contains("ID_EXPORT_PDF"));
 }
 
 #[cfg(windows)]

@@ -34,6 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 pub const WM_SCAN_COMPLETE: u32 = WM_APP + 1;
 /// 后台扫描产生一条阶段进度。
 pub const WM_SCAN_PROGRESS: u32 = WM_APP + 2;
+/// 后台 PDF 导出完成，可读取导出结果。
+pub const WM_EXPORT_COMPLETE: u32 = WM_APP + 3;
 
 /// 一次完整扫描的结果；各采集器相互独立，失败只影响对应页面。
 #[derive(Debug, Clone)]

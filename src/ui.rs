@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -13,19 +14,21 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::SS_ICON;
+use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Error, PCWSTR, Result, w};
+use windows::core::{Error, PCWSTR, PWSTR, Result, w};
 
 use crate::app::{ScanMessage, scan_message_from_result};
 use crate::filter::HistoryFilter;
 use crate::presentation::{
     browser_scan_summary, network_scan_summary, source_status_text, usb_scan_summary,
 };
-use crate::{ScanReport, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
+use crate::{ScanReport, WM_EXPORT_COMPLETE, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
 mod about;
+mod system;
 mod tables;
 #[allow(dead_code)]
 mod theme;
@@ -44,7 +47,9 @@ const ID_NAV_NETWORK: i32 = 102;
 const ID_NAV_BROWSER: i32 = 103;
 const ID_NAV_SOURCES: i32 = 104;
 const ID_NAV_ABOUT: i32 = 105;
+const ID_NAV_SYSTEM: i32 = 106;
 const ID_REFRESH: i32 = 200;
+const ID_EXPORT_PDF: i32 = 201;
 const ID_APPLY_FILTER: i32 = 202;
 const ID_CLEAR_FILTER: i32 = 203;
 const ID_SEARCH: i32 = 210;
@@ -77,9 +82,10 @@ impl UiRect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UiLayout {
     sidebar: UiRect,
-    nav_buttons: [UiRect; 6],
+    nav_buttons: [UiRect; 7],
     header_icon: UiRect,
     title: UiRect,
+    export_pdf: UiRect,
     refresh: UiRect,
     common_filters: UiRect,
     filter_labels: [UiRect; 3],
@@ -167,11 +173,17 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         scale(120),
         button_height,
     );
+    let export_pdf = rect(
+        refresh.left - margin - scale(144),
+        header_top,
+        scale(144),
+        button_height,
+    );
     let header_icon = rect(content_left, header_top + scale(2), scale(32), scale(32));
     let title = UiRect {
         left: header_icon.right + scale(12),
         top: header_top,
-        right: (refresh.left - margin).max(content_left + 1),
+        right: (export_pdf.left - margin).max(content_left + 1),
         bottom: header_top + scale(40),
     };
 
@@ -298,6 +310,7 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
         nav_buttons,
         header_icon,
         title,
+        export_pdf,
         refresh,
         common_filters,
         filter_labels,
@@ -327,6 +340,7 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Overview,
+    System,
     Usb,
     Network,
     Browser,
@@ -351,15 +365,18 @@ struct WindowState {
     about_icon_loaded: bool,
     status: HWND,
     refresh: HWND,
+    export_pdf: HWND,
     search: HWND,
     date_from: HWND,
     date_to: HWND,
     apply_filter: HWND,
     clear_filter: HWND,
     filter_labels: [HWND; 3],
-    nav_buttons: [HWND; 6],
+    nav_buttons: [HWND; 7],
     sender: Sender<ScanMessage>,
     receiver: Receiver<ScanMessage>,
+    export_sender: Sender<ExportMessage>,
+    export_receiver: Receiver<ExportMessage>,
     report: Option<ScanReport>,
     filter: HistoryFilter,
     browser_indices: RefCell<Vec<usize>>,
@@ -367,6 +384,13 @@ struct WindowState {
     sort_column: usize,
     sort_ascending: bool,
     scanning: bool,
+    exporting: bool,
+}
+
+#[derive(Debug)]
+enum ExportMessage {
+    Complete(crate::pdf::PdfExport),
+    Failed(String),
 }
 
 /// 资源 ID 1 由 build.rs 嵌入；`LR_SHARED` 句柄由系统管理，不调用 `DestroyIcon`。
@@ -542,11 +566,18 @@ unsafe extern "system" fn window_proc(
                         state.scanning = false;
                         let _ = unsafe { EnableWindow(state.refresh, true) };
                         state.report = Some(report);
+                        let _ = unsafe { EnableWindow(state.export_pdf, !state.exporting) };
                         unsafe { show_page(window, state, state.page) };
                     }
                     Ok(ScanMessage::Failed(message)) => {
                         state.scanning = false;
                         let _ = unsafe { EnableWindow(state.refresh, true) };
+                        let _ = unsafe {
+                            EnableWindow(
+                                state.export_pdf,
+                                state.report.is_some() && !state.exporting,
+                            )
+                        };
                         let message = if state.page == Page::Usb {
                             format!("{message} {}", usb::USB_FIXED_WARNING)
                         } else {
@@ -555,6 +586,47 @@ unsafe extern "system" fn window_proc(
                         let _ = set_text(state.status, &message);
                     }
                     _ => {}
+                }
+            }
+            LRESULT(0)
+        }
+        WM_EXPORT_COMPLETE => {
+            if let Some(state) = unsafe { window_state(window) } {
+                match state.export_receiver.try_recv() {
+                    Ok(ExportMessage::Complete(exported)) => {
+                        state.exporting = false;
+                        let _ = unsafe { EnableWindow(state.export_pdf, !state.scanning) };
+                        let message = format!(
+                            "PDF 报告与 SHA-256 校验文件已生成。\r\n\r\n校验文件：{}\r\nSHA-256：{}",
+                            exported.checksum_path.display(),
+                            exported.sha256
+                        );
+                        let _ = set_text(state.status, "PDF 报告导出完成。");
+                        let message = wide(&message);
+                        let _ = unsafe {
+                            MessageBoxW(
+                                window,
+                                PCWSTR(message.as_ptr()),
+                                w!("导出完成"),
+                                MB_OK | MB_ICONINFORMATION,
+                            )
+                        };
+                    }
+                    Ok(ExportMessage::Failed(error)) => {
+                        state.exporting = false;
+                        let _ = unsafe { EnableWindow(state.export_pdf, !state.scanning) };
+                        let _ = set_text(state.status, &format!("PDF 导出失败：{error}"));
+                        let error = wide(&error);
+                        let _ = unsafe {
+                            MessageBoxW(
+                                window,
+                                PCWSTR(error.as_ptr()),
+                                w!("PDF 导出失败"),
+                                MB_OK | MB_ICONERROR,
+                            )
+                        };
+                    }
+                    Err(_) => {}
                 }
             }
             LRESULT(0)
@@ -604,6 +676,7 @@ unsafe fn draw_navigation_button(state: &WindowState, lparam: LPARAM) -> bool {
         || !matches!(
             command_id,
             ID_NAV_OVERVIEW
+                | ID_NAV_SYSTEM
                 | ID_NAV_USB
                 | ID_NAV_NETWORK
                 | ID_NAV_BROWSER
@@ -763,6 +836,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let theme = ThemeResources::create(parent);
     let nav_buttons = [
         unsafe { create_nav_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
+        unsafe { create_nav_button(parent, ID_NAV_SYSTEM, w!("计算机信息"))? },
         unsafe { create_nav_button(parent, ID_NAV_USB, w!("USB 设备"))? },
         unsafe { create_nav_button(parent, ID_NAV_NETWORK, w!("网络记录"))? },
         unsafe { create_nav_button(parent, ID_NAV_BROWSER, w!("浏览器记录"))? },
@@ -784,6 +858,8 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let _ = unsafe { ShowWindow(about_icon, SW_HIDE) };
     let title = unsafe { create_static(parent, w!("USB 设备历史"))? };
     let refresh = unsafe { create_button(parent, ID_REFRESH, w!("重新扫描"))? };
+    let export_pdf = unsafe { create_button(parent, ID_EXPORT_PDF, w!("导出 PDF 报告"))? };
+    let _ = unsafe { EnableWindow(export_pdf, false) };
     let filter_labels = [
         unsafe { create_static(parent, w!("搜索："))? },
         unsafe { create_static(parent, w!("开始："))? },
@@ -876,6 +952,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
     let _ = set_text(about_text, &about::about_text());
     let status = unsafe { create_static(parent, w!("准备扫描本机 USB 历史……"))? };
     let (sender, receiver) = mpsc::channel();
+    let (export_sender, export_receiver) = mpsc::channel();
 
     let state = WindowState {
         theme,
@@ -892,6 +969,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         about_icon_loaded: about_image.is_some(),
         status,
         refresh,
+        export_pdf,
         search,
         date_from,
         date_to,
@@ -901,6 +979,8 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         nav_buttons,
         sender,
         receiver,
+        export_sender,
+        export_receiver,
         report: None,
         filter: HistoryFilter::default(),
         browser_indices: RefCell::new(Vec::new()),
@@ -908,6 +988,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         sort_column: 0,
         sort_ascending: true,
         scanning: false,
+        exporting: false,
     };
     unsafe { apply_fonts(&state) };
     Ok(state)
@@ -941,6 +1022,7 @@ unsafe fn apply_fonts(state: &WindowState) {
 
     for control in [
         state.refresh,
+        state.export_pdf,
         state.search,
         state.date_from,
         state.date_to,
@@ -1067,12 +1149,14 @@ unsafe fn create_control(
 unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32, notification: u16) {
     match id {
         ID_NAV_OVERVIEW => unsafe { show_page(window, state, Page::Overview) },
+        ID_NAV_SYSTEM => unsafe { show_page(window, state, Page::System) },
         ID_NAV_USB => unsafe { show_page(window, state, Page::Usb) },
         ID_NAV_NETWORK => unsafe { show_page(window, state, Page::Network) },
         ID_NAV_BROWSER => unsafe { show_page(window, state, Page::Browser) },
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
         ID_NAV_ABOUT => unsafe { show_page(window, state, Page::About) },
         ID_REFRESH => unsafe { start_scan(window, state) },
+        ID_EXPORT_PDF => unsafe { choose_and_start_export(window, state) },
         ID_APPLY_FILTER => unsafe { apply_filter(window, state, true) },
         ID_CLEAR_FILTER => unsafe { clear_filter(window, state) },
         usb::ID_USB_ACTION_FILTER | usb::ID_USB_CONFIDENCE_FILTER
@@ -1135,6 +1219,7 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     }
     state.scanning = true;
     let _ = unsafe { EnableWindow(state.refresh, false) };
+    let _ = unsafe { EnableWindow(state.export_pdf, false) };
     let status = if state.page == Page::Usb {
         format!(
             "正在读取 USB、网络和浏览器历史；窗口可继续操作…… {}",
@@ -1169,7 +1254,7 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     for button in state.nav_buttons {
         let _ = unsafe { InvalidateRect(button, None, true) };
     }
-    let show_standard_list = page == Page::Network;
+    let show_standard_list = matches!(page, Page::System | Page::Network);
     let show_browser_list = page == Page::Browser;
     let show_about = page == Page::About;
     let show_details =
@@ -1209,6 +1294,7 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     };
     let _ = unsafe { ShowWindow(state.about_text, if show_about { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe { ShowWindow(state.refresh, SW_SHOW) };
+    let _ = unsafe { ShowWindow(state.export_pdf, SW_SHOW) };
     for control in [
         state.search,
         state.date_from,
@@ -1258,6 +1344,12 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                 })
                 .unwrap_or_else(|| "正在读取本机历史数据……".to_string());
             let _ = set_text(state.placeholder, &text);
+        }
+        Page::System => {
+            let _ = set_text(state.title, "计算机与硬件信息");
+            if let Some(report) = state.report.as_ref() {
+                unsafe { system::render(state, &report.system) };
+            }
         }
         Page::Usb => {
             let _ = set_text(state.title, "USB 设备历史（非完整插拔日志）");
@@ -1312,6 +1404,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     unsafe {
         move_control(state.header_icon, layout.header_icon);
         move_control(state.title, layout.title);
+        move_control(state.export_pdf, layout.export_pdf);
         move_control(state.refresh, layout.refresh);
         move_control(state.filter_labels[0], layout.filter_labels[0]);
         move_control(state.filter_labels[1], layout.filter_labels[1]);
@@ -1329,7 +1422,7 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
             state.usb.layout(&layout);
             move_control(state.details, layout.usb_details);
         }
-    } else if matches!(state.page, Page::Network | Page::Browser) {
+    } else if matches!(state.page, Page::System | Page::Network | Page::Browser) {
         let active_list = if state.page == Page::Browser {
             state.browser_list
         } else {
@@ -1360,6 +1453,96 @@ unsafe fn move_control(control: HWND, rect: UiRect) {
         return;
     }
     let _ = unsafe { MoveWindow(control, rect.left, rect.top, width, height, true) };
+}
+
+/// 选择新文件名后在后台生成报告；已有文件由导出层拒绝覆盖。
+unsafe fn choose_and_start_export(window: HWND, state: &mut WindowState) {
+    if state.exporting {
+        return;
+    }
+    let Some(report) = state.report.as_ref() else {
+        let _ = unsafe {
+            MessageBoxW(
+                window,
+                w!("请等待本次扫描完成后再导出报告。"),
+                w!("尚无可导出报告"),
+                MB_OK | MB_ICONINFORMATION,
+            )
+        };
+        return;
+    };
+    let Some(target) = (unsafe { choose_pdf_path(window, report) }) else {
+        return;
+    };
+
+    let report = report.clone();
+    let sender = state.export_sender.clone();
+    let window_handle = window.0 as usize;
+    state.exporting = true;
+    let _ = unsafe { EnableWindow(state.export_pdf, false) };
+    let _ = set_text(state.status, "正在生成完整 PDF 报告与 SHA-256 校验文件……");
+    thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let font = crate::pdf::discover_system_font()?;
+            let lines = crate::report::build_report_lines(&report);
+            crate::pdf::export_pdf(&target, &lines, &[font.path])
+        }));
+        let message = match result {
+            Ok(Ok(exported)) => ExportMessage::Complete(exported),
+            Ok(Err(error)) => ExportMessage::Failed(error.to_string()),
+            Err(_) => ExportMessage::Failed("PDF 导出线程异常中止。".to_string()),
+        };
+        if sender.send(message).is_ok() {
+            let window = HWND(window_handle as *mut c_void);
+            let _ = unsafe { PostMessageW(window, WM_EXPORT_COMPLETE, WPARAM(0), LPARAM(0)) };
+        }
+    });
+}
+
+/// 使用 Windows 7 自带的“另存为”对话框，仅返回用户选定的新 PDF 路径。
+unsafe fn choose_pdf_path(window: HWND, report: &ScanReport) -> Option<PathBuf> {
+    let mut file = [0u16; 32_768];
+    let suggested = format!(
+        "本机历史记录查看器-{}.pdf",
+        report.scanned_at.format("%Y%m%d-%H%M%S")
+    );
+    let suggested = suggested.encode_utf16().collect::<Vec<_>>();
+    let length = suggested.len().min(file.len().saturating_sub(1));
+    file[..length].copy_from_slice(&suggested[..length]);
+    let filter = "PDF 报告 (*.pdf)\0*.pdf\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: w!("导出只读 PDF 报告"),
+        Flags: OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        lpstrDefExt: w!("pdf"),
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        let error = unsafe { CommDlgExtendedError() };
+        if error.0 != 0 {
+            let message = wide(&format!("无法打开保存对话框，错误代码：{}", error.0));
+            let _ = unsafe {
+                MessageBoxW(
+                    window,
+                    PCWSTR(message.as_ptr()),
+                    w!("选择保存位置失败"),
+                    MB_OK | MB_ICONERROR,
+                )
+            };
+        }
+        return None;
+    }
+    let end = file
+        .iter()
+        .position(|value| *value == 0)
+        .unwrap_or(file.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
 }
 
 unsafe fn window_state(window: HWND) -> Option<&'static mut WindowState> {

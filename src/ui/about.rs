@@ -12,7 +12,7 @@ pub(super) fn window_title() -> String {
 pub(super) fn about_text() -> String {
     format!(
         "{APP_NAME}\r\n版本：{APP_VERSION}\r\n作者：{APP_AUTHOR}\r\n更新日期：{APP_UPDATED}\r\n许可证：MIT License\r\n\r\n\
-功能介绍\r\n• USB 设备痕迹、证据关联与证据时间线\r\n• 有线与无线网络记录\r\n• IE、Chrome、Edge、Firefox 浏览器访问记录\r\n• 按关键词、日期、动作和可信度搜索与筛选\r\n\r\n\
+功能介绍\r\n• 计算机与硬件信息、MAC 地址和硬盘序列号\r\n• USB 设备痕迹、证据关联与证据时间线\r\n• 有线与无线网络记录\r\n• IE、Chrome、Edge、Firefox 浏览器访问记录\r\n• 按关键词、日期、动作和可信度搜索与筛选\r\n• 导出只读 PDF 报告及 SHA-256 防篡改校验\r\n\r\n\
 只读原则\r\n本软件只读分析本机已有的 Windows 原生日志、注册表和浏览器数据库，不安装采集服务，也不建立持久化记录。\r\n\r\n\
 证据边界\r\n系统留下的证据可能不完整，不能视为完整行为流水；设备安装、出现、挂载或快捷方式修改时间不能单独证明连接、断开或文件成功打开。未连通点击不一定产生可恢复浏览历史。\r\n\r\n\
 兼容范围\r\nWindows 7 x86/x64 已完成编译和 PE 静态检查；未宣称 Windows 7 真机运行验证。"

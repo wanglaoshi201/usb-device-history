@@ -67,9 +67,10 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> O
         return None;
     }
     let header = unsafe { &*(lparam.0 as *const NMHDR) };
+    let system_list = state.page == Page::System && header.hwndFrom == state.list;
     let network_list = state.page == Page::Network && header.hwndFrom == state.list;
     let browser_list = state.page == Page::Browser && header.hwndFrom == state.browser_list;
-    if header.code == NM_CUSTOMDRAW && (network_list || browser_list) {
+    if header.code == NM_CUSTOMDRAW && (system_list || network_list || browser_list) {
         return Some(unsafe { handle_list_custom_draw(lparam) });
     }
     if header.code == LVN_COLUMNCLICK && (network_list || browser_list) {
@@ -79,7 +80,7 @@ pub(super) unsafe fn handle_notify(state: &mut WindowState, lparam: LPARAM) -> O
         }
         return Some(LRESULT(0));
     }
-    if header.code == LVN_ITEMCHANGED && (network_list || browser_list) {
+    if header.code == LVN_ITEMCHANGED && (system_list || network_list || browser_list) {
         let notification = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
         if notification.iItem >= 0 && notification.uNewState & LVIS_SELECTED.0 != 0 {
             unsafe { show_selected_details(state, notification.iItem as usize) };
@@ -134,6 +135,12 @@ unsafe fn show_selected_details(state: &WindowState, row: usize) {
         return;
     };
     let text = match state.page {
+        Page::System => report.system.items.get(row).map(|item| {
+            format!(
+                "类别：{}\r\n项目：{}\r\n值：{}\r\n\r\n说明：该值由本机 WMI 只读查询取得；“未提供”表示系统未返回该字段。",
+                item.group, item.name, item.value
+            )
+        }),
         Page::Network => report
             .network
             .events
@@ -326,7 +333,7 @@ pub(super) unsafe fn render_source_details(state: &WindowState, report: &ScanRep
     );
 }
 
-unsafe fn insert_list_row(list: HWND, row_index: usize, values: &[String; 7]) {
+pub(super) unsafe fn insert_list_row(list: HWND, row_index: usize, values: &[String]) {
     for (column_index, value) in values.iter().enumerate() {
         let mut text = wide(value);
         let item = LVITEMW {

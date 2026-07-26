@@ -31,7 +31,8 @@ fn minimum_layout_keeps_every_control_ordered_and_inside_the_client() {
     let metrics = UiMetrics::new(96);
     let layout = calculate_layout(metrics, 1024, 720);
 
-    assert!(layout.title.right <= layout.refresh.left - 10);
+    assert!(layout.title.right <= layout.export_pdf.left - 10);
+    assert!(layout.export_pdf.right < layout.refresh.left);
     assert!(layout.common_filters.bottom < layout.usb_filters.top);
     assert!(layout.usb_filters.bottom < layout.usb_tabs.top);
     assert!(layout.usb_tabs.bottom <= layout.usb_details.top);
@@ -68,21 +69,22 @@ fn high_dpi_layout_scales_the_same_logical_geometry() {
         {
             assert_eq!(actual, scale_rect(metrics, expected));
         }
-        assert!(layout.title.right <= layout.refresh.left - metrics.scale(10));
+        assert!(layout.title.right <= layout.export_pdf.left - metrics.scale(10));
+        assert!(layout.export_pdf.right < layout.refresh.left);
         assert!(layout.usb_list.bottom <= layout.usb_details.top);
         assert!(layout.usb_details.bottom < layout.status.top);
     }
 }
 
 #[test]
-fn minimum_navigation_reserves_six_non_overlapping_buttons() {
+fn minimum_navigation_reserves_seven_non_overlapping_buttons() {
     let layout = calculate_layout(UiMetrics::new(96), 1024, 720);
 
-    assert_eq!(layout.nav_buttons.len(), 6);
+    assert_eq!(layout.nav_buttons.len(), 7);
     for pair in layout.nav_buttons.windows(2) {
         assert!(pair[0].bottom < pair[1].top);
     }
-    assert!(layout.nav_buttons[5].bottom <= 720 - 16);
+    assert!(layout.nav_buttons[6].bottom <= 720 - 16);
 }
 
 #[test]
@@ -150,6 +152,7 @@ fn layout_rects(layout: &UiLayout) -> Vec<UiRect> {
     rects.extend([
         layout.header_icon,
         layout.title,
+        layout.export_pdf,
         layout.refresh,
         layout.common_filters,
         layout.filter_labels[0],
