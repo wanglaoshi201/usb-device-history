@@ -1203,7 +1203,7 @@ checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
 
 [[package]]
 name = "usb-device-history"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "printpdf",

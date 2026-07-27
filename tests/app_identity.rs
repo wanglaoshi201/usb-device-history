@@ -8,7 +8,7 @@ fn read_text(path: &str) -> String {
 fn cargo_metadata_declares_release_identity() {
     let cargo = read_text("Cargo.toml");
 
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.0");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.1");
     assert_eq!(env!("CARGO_PKG_AUTHORS"), "王森");
     assert!(cargo.contains("build = \"build.rs\""));
 }
@@ -21,8 +21,8 @@ fn windows_resource_declares_exact_release_identity() {
     assert!(build.contains(r#".set("ProductName", "本机历史记录查看器")"#));
     assert!(build.contains(r#".set("CompanyName", "王森")"#));
     assert!(build.contains(r#".set("LegalCopyright", "Copyright © 2026 王森")"#));
-    assert!(build.contains(r#".set("FileVersion", "1.1.0.0")"#));
-    assert!(build.contains(r#".set("ProductVersion", "1.1.0.0")"#));
+    assert!(build.contains(r#".set("FileVersion", "1.1.1.0")"#));
+    assert!(build.contains(r#".set("ProductVersion", "1.1.1.0")"#));
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn about_module_is_the_single_source_of_release_information() {
         r#"APP_NAME: &str = "本机历史记录查看器""#,
         r#"APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"))"#,
         r#"APP_AUTHOR: &str = "王森""#,
-        r#"APP_UPDATED: &str = "2026-07-26""#,
+        r#"APP_UPDATED: &str = "2026-07-27""#,
     ] {
         assert!(
             about.contains(declaration),
@@ -158,7 +158,7 @@ fn about_text_covers_features_read_only_principle_and_evidence_limits() {
 
 #[cfg(windows)]
 mod windows_binary {
-    use std::{ffi::c_void, ptr, slice};
+    use std::{ffi::c_void, fs, ptr, slice};
     use windows::{
         Win32::{
             Foundation::{FreeLibrary, HANDLE, HMODULE},
@@ -250,8 +250,8 @@ mod windows_binary {
         let translation = format!("{:04x}{:04x}", translation[0], translation[1]);
 
         let expected = [
-            ("FileVersion", "1.1.0.0"),
-            ("ProductVersion", "1.1.0.0"),
+            ("FileVersion", "1.1.1.0"),
+            ("ProductVersion", "1.1.1.0"),
             ("ProductName", "本机历史记录查看器"),
             ("FileDescription", "本机历史记录查看器"),
             ("CompanyName", "王森"),
@@ -285,5 +285,24 @@ mod windows_binary {
         assert!(manifest.contains("version=\"6.0.0.0\""));
         assert!(manifest.contains("<dpiAware>true</dpiAware>"));
         assert!(manifest.contains("35138b9a-5d96-4fbd-8e2d-a2440225f93a"));
+    }
+
+    #[test]
+    fn built_executable_does_not_import_windows_8_winrt_error_api() {
+        let executable =
+            fs::read(env!("CARGO_BIN_EXE_usb-device-history")).expect("无法读取主程序");
+
+        for forbidden in [
+            b"api-ms-win-core-winrt-error-l1-1-0.dll".as_slice(),
+            b"RoOriginateErrorW".as_slice(),
+        ] {
+            assert!(
+                !executable
+                    .windows(forbidden.len())
+                    .any(|window| window.eq_ignore_ascii_case(forbidden)),
+                "主程序含有 Windows 7 不支持的导入：{}",
+                String::from_utf8_lossy(forbidden)
+            );
+        }
     }
 }

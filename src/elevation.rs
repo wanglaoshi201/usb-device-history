@@ -25,10 +25,7 @@ pub fn ensure_administrator() -> Result<bool> {
         )
     };
     if result.0 as isize <= 32 {
-        return Err(Error::new(
-            HRESULT(0x80070005_u32 as i32),
-            "未获得管理员权限，程序未启动。",
-        ));
+        return Err(Error::from_hresult(HRESULT(0x80070005_u32 as i32)));
     }
     Ok(false)
 }
