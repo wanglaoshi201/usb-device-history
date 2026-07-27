@@ -26,6 +26,7 @@ pub mod wmi_query;
 use std::collections::HashMap;
 
 use app::UsbScanReport;
+use bluetooth::BluetoothScanReport;
 use browser::BrowserScanReport;
 use chrono::{DateTime, Local, Utc};
 use device::UsbDevice;
@@ -50,6 +51,7 @@ pub struct ScanReport {
     pub updates: WindowsUpdateReport,
     pub usb: UsbScanReport,
     pub mobile: MobileScanReport,
+    pub bluetooth: BluetoothScanReport,
     pub network: NetworkScanReport,
     pub browser: BrowserScanReport,
 }
@@ -68,6 +70,7 @@ pub fn collect_scan_report_with_options(
     let updates = windows_update::collect_windows_updates();
     let usb = usb::collect_usb_report(include_all_users, progress);
     let mobile = mobile::build_mobile_report(&usb.deep);
+    let bluetooth = bluetooth::collect_bluetooth_report();
     let network = network::collect_network_report();
     let browser = browser::collect_browser_report();
     ScanReport {
@@ -76,6 +79,7 @@ pub fn collect_scan_report_with_options(
         updates,
         usb,
         mobile,
+        bluetooth,
         network,
         browser,
     }

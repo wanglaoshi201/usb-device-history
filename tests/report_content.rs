@@ -58,6 +58,7 @@ fn sample_scan() -> ScanReport {
             sources: vec![source()],
         },
         mobile: Default::default(),
+        bluetooth: Default::default(),
         network: NetworkScanReport {
             events: vec![NetworkEvent {
                 time,

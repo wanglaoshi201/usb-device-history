@@ -78,3 +78,9 @@ fn same_address_merges_current_and_historical_flags() {
     assert!(merged[0].source.contains("API"));
     assert!(merged[0].source.contains("BTHPORT"));
 }
+
+#[test]
+fn complete_scan_contains_bluetooth_source_status() {
+    let report = usb_device_history::collect_scan_report();
+    assert!(!report.bluetooth.sources.is_empty());
+}
