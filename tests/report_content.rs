@@ -25,6 +25,7 @@ fn sample_scan() -> ScanReport {
             sources: vec![source()],
             timeline: Default::default(),
         },
+        updates: Default::default(),
         usb: UsbScanReport {
             scanned_at: time.with_timezone(&Local),
             devices: Vec::new(),

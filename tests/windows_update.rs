@@ -44,3 +44,12 @@ fn live_update_collection_reports_both_local_sources() {
             | SourceState::Failed
     )));
 }
+
+#[test]
+fn complete_scan_keeps_update_results_separate_from_system_items() {
+    let report = usb_device_history::collect_scan_report();
+    assert_eq!(report.updates.sources.len(), 2);
+    assert!(report.system.sources.iter().all(|source| {
+        source.name != "Windows Update 本地历史" && source.name != "WMI QFE 补丁"
+    }));
+}

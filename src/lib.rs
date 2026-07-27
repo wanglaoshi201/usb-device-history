@@ -30,6 +30,7 @@ use device::UsbDevice;
 use network::NetworkScanReport;
 use system_info::SystemInfoReport;
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+use windows_update::WindowsUpdateReport;
 
 /// 后台扫描完成并可读取最终报告。
 pub const WM_SCAN_COMPLETE: u32 = WM_APP + 1;
@@ -43,6 +44,7 @@ pub const WM_EXPORT_COMPLETE: u32 = WM_APP + 3;
 pub struct ScanReport {
     pub scanned_at: DateTime<Local>,
     pub system: SystemInfoReport,
+    pub updates: WindowsUpdateReport,
     pub usb: UsbScanReport,
     pub network: NetworkScanReport,
     pub browser: BrowserScanReport,
@@ -59,12 +61,14 @@ pub fn collect_scan_report_with_options(
     progress: impl FnMut(&'static str),
 ) -> ScanReport {
     let system = system_info::collect_system_info();
+    let updates = windows_update::collect_windows_updates();
     let usb = usb::collect_usb_report(include_all_users, progress);
     let network = network::collect_network_report();
     let browser = browser::collect_browser_report();
     ScanReport {
         scanned_at: Local::now(),
         system,
+        updates,
         usb,
         network,
         browser,
