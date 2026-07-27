@@ -151,6 +151,7 @@ pub struct UsbDeviceProfile {
     pub highest_confidence: AssociationConfidence,
     pub evidence_ids: Vec<u64>,
     pub conflict: Option<String>,
+    pub details: crate::usb::classify::ProfileDetails,
 }
 
 /// 时间线中一条证据与设备档案的关联结果。

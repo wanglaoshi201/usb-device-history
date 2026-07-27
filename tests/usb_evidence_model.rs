@@ -53,6 +53,7 @@ fn profile_and_timeline_use_optional_association_types() {
         highest_confidence: AssociationConfidence::Confirmed,
         evidence_ids: vec![evidence.id],
         conflict: None,
+        details: Default::default(),
     };
     let timeline = UsbTimelineEvent {
         evidence_id: evidence.id,

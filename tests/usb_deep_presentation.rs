@@ -71,6 +71,7 @@ fn sample_report() -> UsbDeepReport {
             highest_confidence: AssociationConfidence::Confirmed,
             evidence_ids: vec![1, 2],
             conflict: None,
+            details: Default::default(),
         }],
         timeline: vec![
             UsbTimelineEvent {
@@ -238,6 +239,7 @@ fn missing_profile_fields_use_existing_placeholders() {
         highest_confidence: AssociationConfidence::Indirect,
         evidence_ids: Vec::new(),
         conflict: None,
+        details: Default::default(),
     };
 
     assert_eq!(

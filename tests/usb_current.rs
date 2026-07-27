@@ -108,6 +108,7 @@ fn current_snapshot_projects_present_not_present_and_unknown_states() {
         highest_confidence: AssociationConfidence::Confirmed,
         evidence_ids: vec![1],
         conflict: None,
+        details: Default::default(),
     };
     let mut report = UsbDeepReport {
         profiles: vec![profile.clone()],

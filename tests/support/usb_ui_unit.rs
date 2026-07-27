@@ -26,6 +26,7 @@ fn profile(id: usize, name: &str, evidence_count: usize) -> UsbDeviceProfile {
         highest_confidence: AssociationConfidence::Indirect,
         evidence_ids: (1..=evidence_count as u64).collect(),
         conflict: None,
+        details: Default::default(),
     }
 }
 

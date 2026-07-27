@@ -51,6 +51,7 @@ fn sample_scan() -> ScanReport {
                     highest_confidence: AssociationConfidence::Confirmed,
                     evidence_ids: Vec::new(),
                     conflict: None,
+                    details: Default::default(),
                 }],
                 ..UsbDeepReport::default()
             },

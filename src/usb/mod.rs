@@ -1,5 +1,6 @@
 //! USB 历史证据的统一模型。
 
+pub mod classify;
 pub mod correlate;
 pub mod current;
 pub mod filter;

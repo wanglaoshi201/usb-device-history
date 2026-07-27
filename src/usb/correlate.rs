@@ -858,6 +858,7 @@ fn build_profile(
         highest_confidence,
         evidence_ids,
         conflict: group.conflict.clone(),
+        details: Default::default(),
     }
 }
 
