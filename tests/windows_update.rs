@@ -1,6 +1,8 @@
 use chrono::{Datelike, Timelike};
+use usb_device_history::app::SourceState;
 use usb_device_history::windows_update::{
-    UpdateOperation, UpdateResult, ole_date_to_local, operation_from_code, result_from_code,
+    UpdateOperation, UpdateResult, collect_windows_updates, ole_date_to_local, operation_from_code,
+    result_from_code,
 };
 
 #[test]
@@ -19,4 +21,26 @@ fn update_codes_have_stable_chinese_meaning() {
     assert_eq!(result_from_code(2), UpdateResult::Succeeded);
     assert_eq!(result_from_code(3), UpdateResult::SucceededWithErrors);
     assert_eq!(result_from_code(99), UpdateResult::Unknown(99));
+}
+
+#[test]
+fn live_update_collection_reports_both_local_sources() {
+    let report = collect_windows_updates();
+    let names = report
+        .sources
+        .iter()
+        .map(|source| source.name)
+        .collect::<Vec<_>>();
+
+    assert!(names.contains(&"Windows Update 本地历史"));
+    assert!(names.contains(&"WMI QFE 补丁"));
+    assert!(report.sources.iter().all(|source| matches!(
+        source.state,
+        SourceState::Available
+            | SourceState::Empty
+            | SourceState::Unavailable
+            | SourceState::AccessDenied
+            | SourceState::Truncated
+            | SourceState::Failed
+    )));
 }

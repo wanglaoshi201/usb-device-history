@@ -23,6 +23,7 @@ fn sample_scan() -> ScanReport {
                 Some("Windows 7".to_string()),
             )],
             sources: vec![source()],
+            timeline: Default::default(),
         },
         usb: UsbScanReport {
             scanned_at: time.with_timezone(&Local),
