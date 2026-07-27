@@ -48,11 +48,11 @@ pub fn usb_row_values(device: &UsbDevice) -> [String; 7] {
 pub fn usb_profile_row_values(profile: &UsbDeviceProfile) -> [String; 8] {
     [
         missing_as_dash(&profile.display_name),
+        profile.details.kind.as_str().to_string(),
+        profile.details.placement.as_str().to_string(),
         vid_pid_text(profile.vid.as_deref(), profile.pid.as_deref()),
         optional_as_dash(profile.serial.as_deref()),
-        format_usb_time(profile.first_seen.as_ref()),
         format_usb_time(profile.last_seen.as_ref()),
-        profile.evidence_ids.len().to_string(),
         connection_state_text(profile.state).to_string(),
         profile.highest_confidence.as_str().to_string(),
     ]
@@ -124,6 +124,34 @@ pub fn usb_profile_details(
             vid_pid_text(profile.vid.as_deref(), profile.pid.as_deref())
         ),
         format!("序列号：{}", optional_as_dash(profile.serial.as_deref())),
+        format!("设备类型：{}", profile.details.kind.as_str()),
+        format!("设备位置：{}", profile.details.placement.as_str()),
+        format!("位置判读依据：{}", profile.details.placement_reason),
+        format!(
+            "设备制造商：{}",
+            optional_as_dash(profile.details.manufacturer.as_deref())
+        ),
+        format!(
+            "驱动提供商：{}",
+            optional_as_dash(profile.details.driver_provider.as_deref())
+        ),
+        format!(
+            "驱动版本：{}",
+            optional_as_dash(profile.details.driver_version.as_deref())
+        ),
+        format!(
+            "驱动日期：{}",
+            optional_as_dash(profile.details.driver_date.as_deref())
+        ),
+        format!(
+            "VID 注册厂商：{}",
+            optional_as_dash(profile.details.vid_vendor.as_deref())
+        ),
+        format!(
+            "芯片/控制器厂商：{}",
+            optional_as_dash(profile.details.chip_vendor.as_deref())
+        ),
+        format!("关联证据数：{}", profile.evidence_ids.len()),
         format!("最近已知连接状态：{}", connection_state_text(profile.state)),
         format!("最高关联可信度：{}", profile.highest_confidence.as_str()),
         format!(

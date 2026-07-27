@@ -38,7 +38,9 @@ pub fn assemble_evidence(
         sources.push(status);
         evidence.append(&mut records);
     }
-    (correlate_evidence(evidence), sources)
+    let mut deep = correlate_evidence(evidence);
+    classify::enrich_profiles(&mut deep.profiles, &deep.evidence);
+    (deep, sources)
 }
 
 /// 顺序执行只读 USB 采集器；每个阶段独立保留状态和已经取得的证据。

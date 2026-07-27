@@ -33,11 +33,11 @@ pub(super) const USB_FIXED_WARNING: &str =
     "系统现有痕迹不代表完整插拔流水；“安装”“出现”“挂载”和“文件访问”不会被冒充为连接或断开。";
 const PROFILE_COLUMNS: [(&str, i32); 8] = [
     ("设备名称", 190),
+    ("类型", 110),
+    ("设备位置", 90),
     ("VID:PID", 90),
     ("序列号", 150),
-    ("首次痕迹", 145),
     ("最后痕迹", 145),
-    ("证据数", 65),
     ("当前状态", 80),
     ("可信度", 80),
 ];
@@ -77,25 +77,9 @@ fn sort_indices(
 ) {
     indices.sort_by(|left, right| {
         let order = match (view, column) {
-            (UsbView::Profiles, 3) => compare_optional(
-                report.profiles.get(*left).and_then(|item| item.first_seen),
-                report.profiles.get(*right).and_then(|item| item.first_seen),
-                ascending,
-            ),
-            (UsbView::Profiles, 4) => compare_optional(
+            (UsbView::Profiles, 5) => compare_optional(
                 report.profiles.get(*left).and_then(|item| item.last_seen),
                 report.profiles.get(*right).and_then(|item| item.last_seen),
-                ascending,
-            ),
-            (UsbView::Profiles, 5) => compare_optional(
-                report
-                    .profiles
-                    .get(*left)
-                    .map(|item| item.evidence_ids.len()),
-                report
-                    .profiles
-                    .get(*right)
-                    .map(|item| item.evidence_ids.len()),
                 ascending,
             ),
             (UsbView::Timeline, 0) => compare_optional(

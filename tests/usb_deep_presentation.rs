@@ -3,6 +3,7 @@ use usb_device_history::presentation::{
     usb_profile_details, usb_profile_row_values, usb_timeline_details, usb_timeline_row_values,
     usb_unmatched_details, usb_unmatched_row_values,
 };
+use usb_device_history::usb::classify::{DeviceKind, DevicePlacement, ProfileDetails};
 use usb_device_history::usb::filter::UsbDeepFilter;
 use usb_device_history::usb::model::{
     AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbDeviceProfile,
@@ -71,7 +72,17 @@ fn sample_report() -> UsbDeepReport {
             highest_confidence: AssociationConfidence::Confirmed,
             evidence_ids: vec![1, 2],
             conflict: None,
-            details: Default::default(),
+            details: ProfileDetails {
+                kind: DeviceKind::Storage,
+                placement: DevicePlacement::External,
+                placement_reason: "移除策略：ExpectOrderlyRemoval".to_string(),
+                manufacturer: Some("SanDisk Corporation".to_string()),
+                driver_provider: Some("Microsoft".to_string()),
+                driver_version: Some("6.1.7601.0".to_string()),
+                driver_date: Some("2026-07-25".to_string()),
+                vid_vendor: Some("SanDisk".to_string()),
+                ..ProfileDetails::default()
+            },
         }],
         timeline: vec![
             UsbTimelineEvent {
@@ -115,8 +126,11 @@ fn fixed_rows_expose_required_columns_without_inventing_missing_values() {
 
     assert_eq!(profile.len(), 8);
     assert_eq!(profile[0], "测试 U 盘");
-    assert_eq!(profile[1], "0781:5591");
-    assert_eq!(profile[5], "2");
+    assert_eq!(profile[1], "存储设备");
+    assert_eq!(profile[2], "外接设备");
+    assert_eq!(profile[3], "0781:5591");
+    assert_eq!(profile[4], "SERIAL-A");
+    assert_eq!(profile[5], "2026-07-25 09:02:03");
     assert_eq!(profile[6], "已连接");
     assert_eq!(profile[7], "已确认");
 
@@ -154,6 +168,12 @@ fn detail_text_keeps_source_confidence_reason_raw_values_and_limits() {
     assert!(profile.contains("DriverFrameworks"));
     assert!(profile.contains("原始时间：2026-07-25T01:02:03.000Z"));
     assert!(profile.contains("档案归并依据：设备实例路径完全一致"));
+    assert!(profile.contains("设备类型：存储设备"));
+    assert!(profile.contains("设备位置：外接设备"));
+    assert!(profile.contains("设备制造商：SanDisk Corporation"));
+    assert!(profile.contains("驱动提供商：Microsoft"));
+    assert!(profile.contains("VID 注册厂商：SanDisk"));
+    assert!(profile.contains("芯片/控制器厂商：—"));
     assert!(unmatched.contains("没有可用于设备归并的强标识"));
     assert!(shell.contains(r"E:\Evidence\report.docx"));
     assert!(shell.contains(SHELL_WARNING));
@@ -244,7 +264,16 @@ fn missing_profile_fields_use_existing_placeholders() {
 
     assert_eq!(
         usb_profile_row_values(&profile),
-        ["—", "—", "—", "未记录", "未记录", "0", "未知", "间接证据"]
+        [
+            "—",
+            "其他设备",
+            "无法确认",
+            "—",
+            "—",
+            "未记录",
+            "未知",
+            "间接证据"
+        ]
     );
     assert!(usb_profile_details(&profile, &[], &[]).contains("档案归并依据：未记录"));
 }
@@ -261,7 +290,7 @@ fn blank_or_one_sided_vid_pid_never_produces_partial_identifiers() {
         profile.vid = vid;
         profile.pid = pid;
 
-        assert_eq!(usb_profile_row_values(&profile)[1], "—");
+        assert_eq!(usb_profile_row_values(&profile)[3], "—");
         assert!(
             usb_profile_details(&profile, &report.evidence, &report.timeline)
                 .contains("VID:PID：—")

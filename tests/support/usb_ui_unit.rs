@@ -31,9 +31,15 @@ fn profile(id: usize, name: &str, evidence_count: usize) -> UsbDeviceProfile {
 }
 
 #[test]
-fn profile_evidence_count_sort_is_numeric_and_deterministic() {
+fn profile_last_seen_sort_is_chronological_and_deterministic() {
+    let older = Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).unwrap();
+    let newer = Utc.with_ymd_and_hms(2026, 7, 2, 0, 0, 0).unwrap();
+    let mut recent = profile(0, "beta", 10);
+    let mut old = profile(1, "Alpha", 2);
+    recent.last_seen = Some(newer);
+    old.last_seen = Some(older);
     let report = UsbDeepReport {
-        profiles: vec![profile(0, "beta", 10), profile(1, "Alpha", 2)],
+        profiles: vec![recent, old],
         ..Default::default()
     };
     let mut indices = vec![0, 1];
@@ -50,8 +56,8 @@ fn profile_text_sort_is_case_insensitive_and_time_sort_keeps_missing_last() {
     let time = Utc.with_ymd_and_hms(2026, 7, 1, 0, 0, 0).unwrap();
     let mut beta = profile(0, "beta", 1);
     let mut alpha = profile(1, "Alpha", 1);
-    alpha.first_seen = Some(time);
-    beta.first_seen = None;
+    alpha.last_seen = Some(time);
+    beta.last_seen = None;
     let report = UsbDeepReport {
         profiles: vec![beta, alpha],
         ..Default::default()
@@ -61,7 +67,7 @@ fn profile_text_sort_is_case_insensitive_and_time_sort_keeps_missing_last() {
     sort_indices(&mut indices, UsbView::Profiles, 0, true, &report);
     assert_eq!(indices, vec![1, 0]);
 
-    sort_indices(&mut indices, UsbView::Profiles, 3, false, &report);
+    sort_indices(&mut indices, UsbView::Profiles, 5, false, &report);
     assert_eq!(indices, vec![1, 0]);
 }
 
