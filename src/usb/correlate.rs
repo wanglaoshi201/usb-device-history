@@ -616,8 +616,10 @@ fn is_profile_anchor(record: &UsbEvidenceRecord) -> bool {
         && record
             .device_instance
             .as_deref()
-            .and_then(canonical_identity)
-            .is_some())
+            .and_then(normalized)
+            .is_some_and(|instance| {
+                instance.starts_with(r"USB\") || instance.starts_with(r"USBSTOR\")
+            }))
         || is_inventory_record(record)
         || record
             .container_id
@@ -784,7 +786,7 @@ fn build_profile(
 
     let display_name = best_display_name(&indices, evidence);
     let category = first_raw_field(&indices, evidence, "设备类别");
-    let vendor_name = first_raw_field(&indices, evidence, "厂商");
+    let vendor_name = first_raw_field(&indices, evidence, "VID 注册厂商");
     let (vid, pid, serial) = match &group.exact_key {
         Some(DeviceKey::Exact(vid, pid, serial)) => {
             (Some(vid.clone()), Some(pid.clone()), Some(serial.clone()))

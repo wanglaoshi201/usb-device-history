@@ -1,7 +1,7 @@
 use usb_device_history::app::{SourceState, SourceStatus};
 use usb_device_history::usb::current::{
-    CurrentUsbDevice, collect_current_usb_evidence, deduplicate_devices, evidence_from_current,
-    record_from_properties,
+    CurrentUsbDevice, CurrentUsbProperties, collect_current_usb_evidence, deduplicate_devices,
+    evidence_from_current, record_from_properties, record_from_property_set,
 };
 use usb_device_history::usb::model::{
     AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbDeviceProfile,
@@ -72,6 +72,7 @@ fn deduplication_is_case_insensitive_and_keeps_the_best_name() {
         vid: Some("0951".into()),
         pid: Some("1666".into()),
         serial: Some("SERIAL-A".into()),
+        properties: Default::default(),
     };
     let named = CurrentUsbDevice {
         device_instance: r"USB\VID_0951&PID_1666\SERIAL-A".into(),
@@ -82,6 +83,7 @@ fn deduplication_is_case_insensitive_and_keeps_the_best_name() {
         vid: Some("0951".into()),
         pid: Some("1666".into()),
         serial: Some("SERIAL-A".into()),
+        properties: Default::default(),
     };
 
     let devices = deduplicate_devices(vec![generic, named]);
@@ -171,7 +173,61 @@ fn live_setupapi_snapshot_returns_a_consistent_source_state() {
             && record.original_time.is_none()
             && record.device_instance.as_deref().is_some_and(|instance| {
                 let upper = instance.to_ascii_uppercase();
-                upper.starts_with(r"USB\") || upper.starts_with(r"USBSTOR\")
+                upper.starts_with(r"USB\")
+                    || upper.starts_with(r"USBSTOR\")
+                    || upper.starts_with(r"SWD\WPDBUSENUM\")
             })
     }));
+}
+
+#[test]
+fn extended_setupapi_properties_are_preserved_as_evidence() {
+    let device = record_from_property_set(
+        r"USB\VID_18D1&PID_4EE7\PHONE-1",
+        CurrentUsbProperties {
+            friendly_name: Some("Android Phone".into()),
+            manufacturer: Some("Google".into()),
+            class_name: Some("WPD".into()),
+            service: Some("WUDFRd".into()),
+            hardware_ids: vec![r"USB\VID_18D1&PID_4EE7".into()],
+            compatible_ids: vec![r"USB\Class_06&SubClass_01&Prot_01".into()],
+            removal_policy: Some("ExpectOrderlyRemoval".into()),
+            driver_provider: Some("Microsoft".into()),
+            driver_version: Some("6.1.7601.0".into()),
+            ..CurrentUsbProperties::default()
+        },
+    )
+    .unwrap();
+    let evidence = evidence_from_current(&device);
+
+    for expected in [
+        "Service",
+        "硬件 ID",
+        "兼容 ID",
+        "移除策略",
+        "驱动提供商",
+        "驱动版本",
+    ] {
+        assert!(evidence.raw_fields.iter().any(|(name, _)| name == expected));
+    }
+}
+
+#[test]
+fn present_wpd_wrapper_is_collected_but_cannot_create_a_profile_alone() {
+    let device = record_from_property_set(
+        r"SWD\WPDBUSENUM\_??_USBSTOR#DISK&VEN_PHONE#SERIAL#{GUID}",
+        CurrentUsbProperties {
+            friendly_name: Some("Phone".into()),
+            class_name: Some("WPD".into()),
+            ..CurrentUsbProperties::default()
+        },
+    )
+    .expect("当前 WPD 节点应保留");
+    let report =
+        usb_device_history::usb::correlate::correlate_evidence(vec![evidence_from_current(
+            &device,
+        )]);
+
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.unmatched_evidence_ids.len(), 1);
 }

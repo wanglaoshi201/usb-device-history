@@ -29,7 +29,7 @@ fn converts_registry_inventory_without_inventing_time() {
         evidence.source_locator,
         r"HKLM\SYSTEM\CurrentControlSet\Enum\USB\VID_0781&PID_5591\SERIAL-A"
     );
-    for field in ["设备名称", "设备类别", "厂商", "注册表设备类型"] {
+    for field in ["设备名称", "设备类别", "VID 注册厂商", "注册表设备类型"] {
         assert!(
             evidence.raw_fields.iter().any(|(name, _)| name == field),
             "缺少原始字段：{field}"

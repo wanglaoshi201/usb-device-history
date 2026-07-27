@@ -215,7 +215,7 @@ fn device_to_evidence_for_branch(device: &UsbDevice, branch: &str) -> UsbEvidenc
             device.device_category.as_str().to_string(),
         ),
         (
-            "厂商".to_string(),
+            "VID 注册厂商".to_string(),
             device
                 .vendor_name
                 .clone()
