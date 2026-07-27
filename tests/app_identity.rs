@@ -153,6 +153,10 @@ fn about_text_covers_features_read_only_principle_and_evidence_limits() {
         assert!(about.contains(expected), "关于页缺少说明：{expected}");
     }
     assert!(ui.contains("ID_NAV_SYSTEM"));
+    assert!(ui.contains("ID_NAV_MOBILE"));
+    assert!(ui.contains("ID_NAV_BLUETOOTH"));
+    assert!(ui.contains("手机设备"));
+    assert!(ui.contains("蓝牙设备"));
     assert!(ui.contains("ID_EXPORT_PDF"));
 }
 

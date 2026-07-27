@@ -28,6 +28,9 @@ use crate::presentation::{
 use crate::{ScanReport, WM_EXPORT_COMPLETE, WM_SCAN_COMPLETE, WM_SCAN_PROGRESS};
 
 mod about;
+mod bluetooth;
+mod device_tabs;
+mod mobile;
 mod system;
 mod tables;
 #[allow(dead_code)]
@@ -48,6 +51,8 @@ const ID_NAV_BROWSER: i32 = 103;
 const ID_NAV_SOURCES: i32 = 104;
 const ID_NAV_ABOUT: i32 = 105;
 const ID_NAV_SYSTEM: i32 = 106;
+const ID_NAV_MOBILE: i32 = 107;
+const ID_NAV_BLUETOOTH: i32 = 108;
 const ID_REFRESH: i32 = 200;
 const ID_EXPORT_PDF: i32 = 201;
 const ID_APPLY_FILTER: i32 = 202;
@@ -82,7 +87,7 @@ impl UiRect {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UiLayout {
     sidebar: UiRect,
-    nav_buttons: [UiRect; 7],
+    nav_buttons: [UiRect; 9],
     header_icon: UiRect,
     title: UiRect,
     export_pdf: UiRect,
@@ -188,7 +193,7 @@ fn calculate_layout(metrics: UiMetrics, width: i32, height: i32) -> UiLayout {
     };
 
     let nav_buttons = std::array::from_fn(|index| {
-        rect(margin, scale(72 + index as i32 * 48), scale(168), scale(36))
+        rect(margin, scale(72 + index as i32 * 42), scale(168), scale(34))
     });
     let sidebar = rect(0, 0, scale(200), height);
 
@@ -342,6 +347,8 @@ enum Page {
     Overview,
     System,
     Usb,
+    Mobile,
+    Bluetooth,
     Network,
     Browser,
     Sources,
@@ -358,6 +365,7 @@ struct WindowState {
     list: HWND,
     browser_list: HWND,
     usb: usb::UsbControls,
+    device_tabs: device_tabs::DeviceTabControls,
     details: HWND,
     placeholder: HWND,
     about_icon: HWND,
@@ -372,7 +380,7 @@ struct WindowState {
     apply_filter: HWND,
     clear_filter: HWND,
     filter_labels: [HWND; 3],
-    nav_buttons: [HWND; 7],
+    nav_buttons: [HWND; 9],
     sender: Sender<ScanMessage>,
     receiver: Receiver<ScanMessage>,
     export_sender: Sender<ExportMessage>,
@@ -549,6 +557,9 @@ unsafe extern "system" fn window_proc(
                 if let Some(result) = unsafe { usb::handle_notify(state, lparam) } {
                     return result;
                 }
+                if let Some(result) = unsafe { device_tabs::handle_notify(state, lparam) } {
+                    return result;
+                }
                 if let Some(result) = unsafe { handle_notify(state, lparam) } {
                     return result;
                 }
@@ -678,6 +689,8 @@ unsafe fn draw_navigation_button(state: &WindowState, lparam: LPARAM) -> bool {
             ID_NAV_OVERVIEW
                 | ID_NAV_SYSTEM
                 | ID_NAV_USB
+                | ID_NAV_MOBILE
+                | ID_NAV_BLUETOOTH
                 | ID_NAV_NETWORK
                 | ID_NAV_BROWSER
                 | ID_NAV_SOURCES
@@ -838,6 +851,8 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         unsafe { create_nav_button(parent, ID_NAV_OVERVIEW, w!("概览"))? },
         unsafe { create_nav_button(parent, ID_NAV_SYSTEM, w!("计算机信息"))? },
         unsafe { create_nav_button(parent, ID_NAV_USB, w!("USB 设备"))? },
+        unsafe { create_nav_button(parent, ID_NAV_MOBILE, w!("手机设备"))? },
+        unsafe { create_nav_button(parent, ID_NAV_BLUETOOTH, w!("蓝牙设备"))? },
         unsafe { create_nav_button(parent, ID_NAV_NETWORK, w!("网络记录"))? },
         unsafe { create_nav_button(parent, ID_NAV_BROWSER, w!("浏览器记录"))? },
         unsafe { create_nav_button(parent, ID_NAV_SOURCES, w!("数据源说明"))? },
@@ -913,6 +928,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         set_list_columns(browser_list, &BROWSER_COLUMNS, theme.metrics);
     }
     let usb = unsafe { usb::UsbControls::create(parent, theme.metrics)? };
+    let device_tabs = unsafe { device_tabs::DeviceTabControls::create(parent)? };
 
     let details = unsafe {
         create_control(
@@ -962,6 +978,7 @@ unsafe fn create_window_state(parent: HWND) -> Result<WindowState> {
         list,
         browser_list,
         usb,
+        device_tabs,
         details,
         placeholder,
         about_icon,
@@ -1041,6 +1058,7 @@ unsafe fn apply_fonts(state: &WindowState) {
         set_list_font(state.list, state.theme.body_font);
         set_list_font(state.browser_list, state.theme.body_font);
         state.usb.apply_font(state.theme.body_font);
+        state.device_tabs.apply_font(state.theme.body_font);
     }
 }
 
@@ -1151,6 +1169,8 @@ unsafe fn handle_command(window: HWND, state: &mut WindowState, id: i32, notific
         ID_NAV_OVERVIEW => unsafe { show_page(window, state, Page::Overview) },
         ID_NAV_SYSTEM => unsafe { show_page(window, state, Page::System) },
         ID_NAV_USB => unsafe { show_page(window, state, Page::Usb) },
+        ID_NAV_MOBILE => unsafe { show_page(window, state, Page::Mobile) },
+        ID_NAV_BLUETOOTH => unsafe { show_page(window, state, Page::Bluetooth) },
         ID_NAV_NETWORK => unsafe { show_page(window, state, Page::Network) },
         ID_NAV_BROWSER => unsafe { show_page(window, state, Page::Browser) },
         ID_NAV_SOURCES => unsafe { show_page(window, state, Page::Sources) },
@@ -1222,11 +1242,11 @@ unsafe fn start_scan(window: HWND, state: &mut WindowState) {
     let _ = unsafe { EnableWindow(state.export_pdf, false) };
     let status = if state.page == Page::Usb {
         format!(
-            "正在读取 USB、网络和浏览器历史；窗口可继续操作…… {}",
+            "正在读取系统、USB、手机、蓝牙、网络和浏览器信息；窗口可继续操作…… {}",
             usb::USB_FIXED_WARNING
         )
     } else {
-        "正在读取 USB、网络和浏览器历史；窗口可继续操作……".to_string()
+        "正在读取系统、USB、手机、蓝牙、网络和浏览器信息；窗口可继续操作……".to_string()
     };
     let _ = set_text(state.status, &status);
     let sender = state.sender.clone();
@@ -1256,9 +1276,13 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
     }
     let show_standard_list = matches!(page, Page::System | Page::Network);
     let show_browser_list = page == Page::Browser;
+    let show_device_tabs = matches!(page, Page::Mobile | Page::Bluetooth);
     let show_about = page == Page::About;
-    let show_details =
-        page == Page::Usb || show_standard_list || show_browser_list || page == Page::Sources;
+    let show_details = page == Page::Usb
+        || show_standard_list
+        || show_browser_list
+        || show_device_tabs
+        || page == Page::Sources;
     let show_placeholder = page == Page::Overview;
     let show_filters = matches!(page, Page::Usb | Page::Network | Page::Browser);
 
@@ -1275,6 +1299,7 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
         )
     };
     unsafe { state.usb.set_visible(page == Page::Usb) };
+    unsafe { state.device_tabs.set_visible(show_device_tabs) };
     let _ = unsafe { ShowWindow(state.details, if show_details { SW_SHOW } else { SW_HIDE }) };
     let _ = unsafe {
         ShowWindow(
@@ -1327,7 +1352,10 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
                         .system
                         .sources
                         .iter()
+                        .chain(report.updates.sources.iter())
                         .chain(report.usb.sources.iter())
+                        .chain(report.mobile.sources.iter())
+                        .chain(report.bluetooth.sources.iter())
                         .chain(report.network.sources.iter())
                         .chain(report.browser.sources.iter())
                         .map(source_status_text)
@@ -1358,6 +1386,20 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
             let to = unsafe { get_text(state.date_to) };
             if unsafe { usb::apply_filter(state, &query, &from, &to) }.is_err() {
                 unsafe { usb::render(state) };
+            }
+        }
+        Page::Mobile => {
+            let _ = set_text(state.title, "手机设备");
+            unsafe {
+                state.device_tabs.set_labels("设备档案", "历史证据");
+                mobile::render(state);
+            }
+        }
+        Page::Bluetooth => {
+            let _ = set_text(state.title, "蓝牙设备");
+            unsafe {
+                state.device_tabs.set_labels("设备状态", "历史证据");
+                bluetooth::render(state);
             }
         }
         Page::Network => {
@@ -1420,6 +1462,11 @@ unsafe fn layout_controls(window: HWND, state: &WindowState) {
     if state.page == Page::Usb {
         unsafe {
             state.usb.layout(&layout);
+            move_control(state.details, layout.usb_details);
+        }
+    } else if matches!(state.page, Page::Mobile | Page::Bluetooth) {
+        unsafe {
+            state.device_tabs.layout(&layout);
             move_control(state.details, layout.usb_details);
         }
     } else if matches!(state.page, Page::System | Page::Network | Page::Browser) {

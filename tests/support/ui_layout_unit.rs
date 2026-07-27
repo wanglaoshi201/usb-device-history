@@ -77,14 +77,14 @@ fn high_dpi_layout_scales_the_same_logical_geometry() {
 }
 
 #[test]
-fn minimum_navigation_reserves_seven_non_overlapping_buttons() {
+fn minimum_navigation_reserves_nine_non_overlapping_buttons() {
     let layout = calculate_layout(UiMetrics::new(96), 1024, 720);
 
-    assert_eq!(layout.nav_buttons.len(), 7);
+    assert_eq!(layout.nav_buttons.len(), 9);
     for pair in layout.nav_buttons.windows(2) {
         assert!(pair[0].bottom < pair[1].top);
     }
-    assert!(layout.nav_buttons[6].bottom <= 720 - 16);
+    assert!(layout.nav_buttons[8].bottom <= 720 - 16);
 }
 
 #[test]

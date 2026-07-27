@@ -326,8 +326,15 @@ pub(super) unsafe fn render_source_details(state: &WindowState, report: &ScanRep
         "系统与硬件信息数据源".to_string(),
     ];
     lines.extend(report.system.sources.iter().map(source_status_text));
+    lines.extend(report.updates.sources.iter().map(source_status_text));
     lines.extend([String::new(), "USB 数据源".to_string()]);
     lines.extend(report.usb.sources.iter().map(source_status_text));
+    lines.push(String::new());
+    lines.push("手机设备数据源".to_string());
+    lines.extend(report.mobile.sources.iter().map(source_status_text));
+    lines.push(String::new());
+    lines.push("蓝牙设备数据源".to_string());
+    lines.extend(report.bluetooth.sources.iter().map(source_status_text));
     lines.push(String::new());
     lines.push("网络数据源".to_string());
     lines.extend(report.network.sources.iter().map(source_status_text));

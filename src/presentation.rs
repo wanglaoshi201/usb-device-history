@@ -3,8 +3,10 @@
 use chrono::Local;
 
 use crate::app::{SourceState, SourceStatus, UsbScanReport};
+use crate::bluetooth::{BluetoothDevice, BluetoothDeviceKind};
 use crate::browser::{BrowserScanReport, BrowserVisit};
 use crate::device::UsbDevice;
+use crate::mobile::{MobileKind, MobileProfile};
 use crate::network::{
     NETWORK_PROFILE_CHANNEL, NLA_CHANNEL, NetworkEvent, NetworkKind, NetworkScanReport,
     WLAN_CHANNEL,
@@ -14,6 +16,60 @@ use crate::usb::model::{
 };
 
 const USB_EVIDENCE_LIMIT: &str = "系统现有痕迹不代表完整插拔流水";
+
+/// 手机档案页只投影已确认字段，缺失时间和标识保持明确占位。
+pub fn mobile_profile_row_values(value: &MobileProfile) -> [String; 8] {
+    let kind = match value.kind {
+        MobileKind::Android => "Android",
+        MobileKind::Apple => "iPhone/Apple",
+        MobileKind::Portable => "其他便携设备",
+        MobileKind::Unknown => "无法确认",
+    };
+    [
+        missing_as_dash(&value.display_name),
+        kind.to_string(),
+        optional_as_dash(value.manufacturer.as_deref()),
+        vid_pid_text(value.vid.as_deref(), value.pid.as_deref()),
+        optional_as_dash(value.serial.as_deref()),
+        format_usb_time(value.first_seen.as_ref()),
+        format_usb_time(value.last_seen.as_ref()),
+        connection_state_text(value.state).to_string(),
+    ]
+}
+
+/// 蓝牙设备页区分扫描时连接状态与系统已记忆/已配对标志。
+pub fn bluetooth_row_values(value: &BluetoothDevice) -> [String; 8] {
+    let kind = match value.kind {
+        BluetoothDeviceKind::Computer => "计算机",
+        BluetoothDeviceKind::Phone => "手机",
+        BluetoothDeviceKind::Network => "网络设备",
+        BluetoothDeviceKind::AudioVideo => "音频/视频设备",
+        BluetoothDeviceKind::Peripheral => "外设",
+        BluetoothDeviceKind::Imaging => "影像设备",
+        BluetoothDeviceKind::Wearable => "可穿戴设备",
+        BluetoothDeviceKind::Toy => "玩具",
+        BluetoothDeviceKind::Health => "健康设备",
+        BluetoothDeviceKind::Unknown => "无法确认",
+    };
+    let time = |time: Option<&chrono::DateTime<Local>>| {
+        time.map(|value| value.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| "未记录".to_string())
+    };
+    [
+        missing_as_dash(&value.name),
+        missing_as_dash(&value.address),
+        kind.to_string(),
+        yes_no(value.connected),
+        yes_no(value.remembered),
+        yes_no(value.authenticated),
+        time(value.last_seen.as_ref()),
+        time(value.last_used.as_ref()),
+    ]
+}
+
+fn yes_no(value: bool) -> String {
+    if value { "是" } else { "否" }.to_string()
+}
 
 /// 生成 USB 列表的七个固定列，避免 Win32 控件层重复判断缺失字段。
 pub fn usb_row_values(device: &UsbDevice) -> [String; 7] {

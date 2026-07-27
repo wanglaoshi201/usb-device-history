@@ -1,6 +1,6 @@
 use super::super::{
-    ID_NAV_ABOUT, ID_NAV_BROWSER, ID_NAV_NETWORK, ID_NAV_OVERVIEW, ID_NAV_SOURCES, ID_NAV_SYSTEM,
-    ID_NAV_USB, Page,
+    ID_NAV_ABOUT, ID_NAV_BLUETOOTH, ID_NAV_BROWSER, ID_NAV_MOBILE, ID_NAV_NETWORK, ID_NAV_OVERVIEW,
+    ID_NAV_SOURCES, ID_NAV_SYSTEM, ID_NAV_USB, Page,
 };
 use super::{
     BASE_DPI, COLOR_ACCENT, COLOR_BACKGROUND, COLOR_PRIMARY, COLOR_ROW_ALT, COLOR_SIDEBAR,
@@ -66,6 +66,8 @@ fn navigation_selection_matches_each_page_and_only_its_button() {
         (Page::Overview, ID_NAV_OVERVIEW),
         (Page::System, ID_NAV_SYSTEM),
         (Page::Usb, ID_NAV_USB),
+        (Page::Mobile, ID_NAV_MOBILE),
+        (Page::Bluetooth, ID_NAV_BLUETOOTH),
         (Page::Network, ID_NAV_NETWORK),
         (Page::Browser, ID_NAV_BROWSER),
         (Page::Sources, ID_NAV_SOURCES),
@@ -75,6 +77,8 @@ fn navigation_selection_matches_each_page_and_only_its_button() {
             ID_NAV_OVERVIEW,
             ID_NAV_SYSTEM,
             ID_NAV_USB,
+            ID_NAV_MOBILE,
+            ID_NAV_BLUETOOTH,
             ID_NAV_NETWORK,
             ID_NAV_BROWSER,
             ID_NAV_SOURCES,

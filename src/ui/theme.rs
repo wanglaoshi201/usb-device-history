@@ -6,8 +6,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::w;
 
 use super::{
-    ID_NAV_ABOUT, ID_NAV_BROWSER, ID_NAV_NETWORK, ID_NAV_OVERVIEW, ID_NAV_SOURCES, ID_NAV_SYSTEM,
-    ID_NAV_USB, Page,
+    ID_NAV_ABOUT, ID_NAV_BLUETOOTH, ID_NAV_BROWSER, ID_NAV_MOBILE, ID_NAV_NETWORK, ID_NAV_OVERVIEW,
+    ID_NAV_SOURCES, ID_NAV_SYSTEM, ID_NAV_USB, Page,
 };
 
 /// Win32 传统桌面布局的逻辑 DPI 基准；Windows 7 不提供逐窗口 DPI API。
@@ -70,6 +70,8 @@ pub(super) fn nav_is_selected(page: Page, command_id: i32) -> bool {
         (Page::Overview, ID_NAV_OVERVIEW)
             | (Page::System, ID_NAV_SYSTEM)
             | (Page::Usb, ID_NAV_USB)
+            | (Page::Mobile, ID_NAV_MOBILE)
+            | (Page::Bluetooth, ID_NAV_BLUETOOTH)
             | (Page::Network, ID_NAV_NETWORK)
             | (Page::Browser, ID_NAV_BROWSER)
             | (Page::Sources, ID_NAV_SOURCES)
