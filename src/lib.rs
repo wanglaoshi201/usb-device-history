@@ -3,6 +3,7 @@
 //! GUI 和测试通过这里复用同一套只读解析逻辑，避免界面层重复解析 Windows 数据源。
 
 pub mod app;
+pub mod bluetooth;
 pub mod browser;
 pub mod device;
 pub mod eventlog;
