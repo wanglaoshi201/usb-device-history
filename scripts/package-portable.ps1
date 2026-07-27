@@ -39,7 +39,7 @@ $shortSha = (& git -C $projectRoot rev-parse --short=8 HEAD).Trim()
 if ($LASTEXITCODE -ne 0 -or -not $shortSha) {
     throw "Unable to resolve the release commit SHA"
 }
-$archive = Join-Path $output "本机历史记录查看器-v1.1.1-Win7至Win11-便携版-$shortSha.zip"
+$archive = Join-Path $output "本机历史记录查看器-v1.2.0-Win7至Win11-便携版-$shortSha.zip"
 Compress-Archive -LiteralPath $x86Target, $x64Target, `
     (Join-Path $output "README.md"), `
     (Join-Path $output "LICENSE"), `

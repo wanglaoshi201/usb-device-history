@@ -8,7 +8,7 @@ fn read_text(path: &str) -> String {
 fn cargo_metadata_declares_release_identity() {
     let cargo = read_text("Cargo.toml");
 
-    assert_eq!(env!("CARGO_PKG_VERSION"), "1.1.1");
+    assert_eq!(env!("CARGO_PKG_VERSION"), "1.2.0");
     assert_eq!(env!("CARGO_PKG_AUTHORS"), "王森");
     assert!(cargo.contains("build = \"build.rs\""));
 }
@@ -21,8 +21,8 @@ fn windows_resource_declares_exact_release_identity() {
     assert!(build.contains(r#".set("ProductName", "本机历史记录查看器")"#));
     assert!(build.contains(r#".set("CompanyName", "王森")"#));
     assert!(build.contains(r#".set("LegalCopyright", "Copyright © 2026 王森")"#));
-    assert!(build.contains(r#".set("FileVersion", "1.1.1.0")"#));
-    assert!(build.contains(r#".set("ProductVersion", "1.1.1.0")"#));
+    assert!(build.contains(r#".set("FileVersion", "1.2.0.0")"#));
+    assert!(build.contains(r#".set("ProductVersion", "1.2.0.0")"#));
 }
 
 #[test]
@@ -147,6 +147,12 @@ fn about_text_covers_features_read_only_principle_and_evidence_limits() {
         "Windows 原生日志、注册表和浏览器数据库",
         "证据可能不完整",
         "未连通点击不一定产生可恢复浏览历史",
+        "系统安装时间",
+        "Windows Update",
+        "USB 设备类型",
+        "手机设备",
+        "蓝牙设备",
+        "访问结果无法确认",
         "Windows 7 x86/x64 已完成编译和 PE 静态检查",
         "未宣称 Windows 7 真机运行验证",
     ] {
@@ -254,8 +260,8 @@ mod windows_binary {
         let translation = format!("{:04x}{:04x}", translation[0], translation[1]);
 
         let expected = [
-            ("FileVersion", "1.1.1.0"),
-            ("ProductVersion", "1.1.1.0"),
+            ("FileVersion", "1.2.0.0"),
+            ("ProductVersion", "1.2.0.0"),
             ("ProductName", "本机历史记录查看器"),
             ("FileDescription", "本机历史记录查看器"),
             ("CompanyName", "王森"),
@@ -299,6 +305,9 @@ mod windows_binary {
         for forbidden in [
             b"api-ms-win-core-winrt-error-l1-1-0.dll".as_slice(),
             b"RoOriginateErrorW".as_slice(),
+            b"api-ms-win-core-winrt".as_slice(),
+            b"RoGetActivationFactory".as_slice(),
+            b"Windows.Devices.Bluetooth".as_slice(),
         ] {
             assert!(
                 !executable
