@@ -1,5 +1,7 @@
+use usb_device_history::app::SourceState;
 use usb_device_history::bluetooth::{
-    BluetoothDeviceKind, address_text, class_of_device_kind, system_time_to_local,
+    BluetoothDeviceKind, address_text, class_of_device_kind, collect_bluetooth_report,
+    system_time_to_local,
 };
 use windows::Win32::Foundation::SYSTEMTIME;
 
@@ -21,4 +23,20 @@ fn class_of_device_maps_only_the_standard_major_class() {
 #[test]
 fn zero_system_time_is_unknown() {
     assert!(system_time_to_local(&SYSTEMTIME::default()).is_none());
+}
+
+#[test]
+fn live_bluetooth_scan_always_reports_native_api_state() {
+    let report = collect_bluetooth_report();
+    assert!(report.sources.iter().any(|source| {
+        source.name == "Windows 蓝牙 API（扫描时状态）"
+            && matches!(
+                source.state,
+                SourceState::Available
+                    | SourceState::Empty
+                    | SourceState::Unavailable
+                    | SourceState::AccessDenied
+                    | SourceState::Failed
+            )
+    }));
 }
