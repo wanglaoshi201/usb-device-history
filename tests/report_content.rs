@@ -1,16 +1,21 @@
 use chrono::{Local, TimeZone, Utc};
 use usb_device_history::ScanReport;
 use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
+use usb_device_history::bluetooth::{BluetoothDevice, BluetoothDeviceKind, BluetoothScanReport};
 use usb_device_history::browser::{
     BrowserRecordState, BrowserScanReport, BrowserVisit, CacheEvidence, VisitOutcome,
 };
+use usb_device_history::mobile::{MobileHistoryEntry, MobileKind, MobileProfile, MobileScanReport};
 use usb_device_history::network::{
     NetworkAction, NetworkEvent, NetworkKind, NetworkScanReport, WLAN_CHANNEL,
 };
 use usb_device_history::report::{ReportLineKind, build_report_lines, wrap_report_text};
-use usb_device_history::system_info::{SystemInfoItem, SystemInfoReport};
+use usb_device_history::system_info::{SystemInfoItem, SystemInfoReport, SystemTimeline};
 use usb_device_history::usb::model::{
-    AssociationConfidence, ConnectionState, UsbDeepReport, UsbDeviceProfile,
+    AssociationConfidence, ConnectionState, EvidenceAction, UsbDeepReport, UsbDeviceProfile,
+};
+use usb_device_history::windows_update::{
+    QuickFixEntry, UpdateOperation, UpdateResult, WindowsUpdateEntry, WindowsUpdateReport,
 };
 
 fn sample_scan() -> ScanReport {
@@ -25,9 +30,31 @@ fn sample_scan() -> ScanReport {
                 Some("Windows 7".to_string()),
             )],
             sources: vec![source()],
-            timeline: Default::default(),
+            timeline: SystemTimeline {
+                install_time: Some(time.fixed_offset()),
+                last_boot_time: Some(time.fixed_offset()),
+                scanned_at: Some(time.with_timezone(&Local)),
+                uptime_seconds: Some(3_661),
+            },
         },
-        updates: Default::default(),
+        updates: WindowsUpdateReport {
+            history: vec![WindowsUpdateEntry {
+                time: Some(time.with_timezone(&Local)),
+                title: "安全更新".to_string(),
+                operation: UpdateOperation::Installation,
+                result: UpdateResult::Succeeded,
+                update_id: Some("UPDATE-ID".to_string()),
+                support_url: None,
+            }],
+            quick_fixes: vec![QuickFixEntry {
+                hot_fix_id: "KB123456".to_string(),
+                description: "Security Update".to_string(),
+                installed_by: "SYSTEM".to_string(),
+                installed_on: "2026-07-26".to_string(),
+            }],
+            sources: vec![source()],
+            history_truncated: false,
+        },
         usb: UsbScanReport {
             scanned_at: time.with_timezone(&Local),
             devices: Vec::new(),
@@ -59,8 +86,46 @@ fn sample_scan() -> ScanReport {
             },
             sources: vec![source()],
         },
-        mobile: Default::default(),
-        bluetooth: Default::default(),
+        mobile: MobileScanReport {
+            profiles: vec![MobileProfile {
+                usb_profile_id: 0,
+                kind: MobileKind::Android,
+                display_name: "测试手机".to_string(),
+                manufacturer: Some("Example".to_string()),
+                model: Some("Phone".to_string()),
+                serial: Some("PHONE-SERIAL".to_string()),
+                vid: Some("18D1".to_string()),
+                pid: Some("4EE7".to_string()),
+                state: ConnectionState::Present,
+                first_seen: Some(time),
+                last_seen: Some(time),
+                evidence_ids: vec![1],
+            }],
+            history: vec![MobileHistoryEntry {
+                usb_profile_id: 0,
+                evidence_id: 1,
+                time: Some(time),
+                action: EvidenceAction::Seen,
+                source: "WPD".to_string(),
+            }],
+            sources: vec![source()],
+        },
+        bluetooth: BluetoothScanReport {
+            devices: vec![BluetoothDevice {
+                address: "00:11:22:33:44:55".to_string(),
+                name: "测试蓝牙设备".to_string(),
+                kind: BluetoothDeviceKind::Phone,
+                class_of_device: 0x0200,
+                connected: false,
+                remembered: true,
+                authenticated: true,
+                last_seen: Some(time.with_timezone(&Local)),
+                last_used: Some(time.with_timezone(&Local)),
+                radio_name: Some("Bluetooth Radio".to_string()),
+                source: "BTHPORT".to_string(),
+            }],
+            sources: vec![source()],
+        },
         network: NetworkScanReport {
             events: vec![NetworkEvent {
                 time,
@@ -104,8 +169,15 @@ fn complete_report_contains_every_required_section_and_evidence_boundary() {
 
     for heading in [
         "计算机信息",
+        "系统时间线",
+        "Windows Update 历史",
+        "QFE 补丁",
         "USB 设备档案",
         "USB 证据时间线",
+        "手机设备",
+        "手机历史证据",
+        "蓝牙设备",
+        "蓝牙历史证据",
         "网络记录",
         "浏览器记录",
         "数据源状态",
@@ -113,6 +185,13 @@ fn complete_report_contains_every_required_section_and_evidence_boundary() {
         assert!(texts.contains(&heading), "缺少报告章节：{heading}");
     }
     assert!(texts.iter().any(|line| line.contains("当前在线")));
+    assert!(
+        texts
+            .iter()
+            .any(|line| line.contains("访问结果") && line.contains("无法确认"))
+    );
+    assert!(texts.iter().any(|line| line.contains("VID 注册厂商")));
+    assert!(texts.iter().any(|line| line.contains("芯片/控制器厂商：—")));
     assert!(
         lines.iter().any(|line| {
             line.kind == ReportLineKind::Warning && line.text.contains("不能证明网页已成功加载")

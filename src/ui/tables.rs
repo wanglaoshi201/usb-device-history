@@ -138,12 +138,7 @@ unsafe fn show_selected_details(state: &WindowState, row: usize) {
         return;
     };
     let text = match state.page {
-        Page::System => report.system.items.get(row).map(|item| {
-            format!(
-                "类别：{}\r\n项目：{}\r\n值：{}\r\n\r\n说明：该值由本机 WMI 只读查询取得；“未提供”表示系统未返回该字段。",
-                item.group, item.name, item.value
-            )
-        }),
+        Page::System => super::system::selected_details(&report.system, &report.updates, row),
         Page::Network => report
             .network
             .events

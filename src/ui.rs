@@ -1376,7 +1376,7 @@ unsafe fn show_page(window: HWND, state: &mut WindowState, page: Page) {
         Page::System => {
             let _ = set_text(state.title, "计算机与硬件信息");
             if let Some(report) = state.report.as_ref() {
-                unsafe { system::render(state, &report.system) };
+                unsafe { system::render(state, &report.system, &report.updates) };
             }
         }
         Page::Usb => {

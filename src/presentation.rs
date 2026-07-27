@@ -14,6 +14,7 @@ use crate::network::{
 use crate::usb::model::{
     AssociationConfidence, ConnectionState, UsbDeviceProfile, UsbEvidenceRecord, UsbTimelineEvent,
 };
+use crate::windows_update::{UpdateOperation, UpdateResult};
 
 const USB_EVIDENCE_LIMIT: &str = "系统现有痕迹不代表完整插拔流水";
 
@@ -69,6 +70,26 @@ pub fn bluetooth_row_values(value: &BluetoothDevice) -> [String; 8] {
 
 fn yes_no(value: bool) -> String {
     if value { "是" } else { "否" }.to_string()
+}
+
+pub fn update_operation_text(value: UpdateOperation) -> String {
+    match value {
+        UpdateOperation::Installation => "安装".to_string(),
+        UpdateOperation::Uninstallation => "卸载".to_string(),
+        UpdateOperation::Unknown(code) => format!("未知（代码 {code}）"),
+    }
+}
+
+pub fn update_result_text(value: UpdateResult) -> String {
+    match value {
+        UpdateResult::NotStarted => "未开始".to_string(),
+        UpdateResult::InProgress => "进行中".to_string(),
+        UpdateResult::Succeeded => "成功".to_string(),
+        UpdateResult::SucceededWithErrors => "成功但有错误".to_string(),
+        UpdateResult::Failed => "失败".to_string(),
+        UpdateResult::Aborted => "已中止".to_string(),
+        UpdateResult::Unknown(code) => format!("未知（代码 {code}）"),
+    }
 }
 
 /// 生成 USB 列表的七个固定列，避免 Win32 控件层重复判断缺失字段。
