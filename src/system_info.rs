@@ -1,8 +1,9 @@
 use std::io;
 
+use chrono::{DateTime, FixedOffset, Local};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use wmi::{COMLibrary, WMIConnection};
+use wmi::{COMLibrary, WMIConnection, WMIDateTime};
 
 use crate::app::{SourceState, SourceStatus};
 
@@ -29,6 +30,49 @@ impl SystemInfoItem {
 pub struct SystemInfoReport {
     pub items: Vec<SystemInfoItem>,
     pub sources: Vec<SourceStatus>,
+    pub timeline: SystemTimeline,
+}
+
+/// 操作系统安装、启动和本次扫描时间；缺失值保持为空，避免推测。
+#[derive(Debug, Clone, Default)]
+pub struct SystemTimeline {
+    pub install_time: Option<DateTime<FixedOffset>>,
+    pub last_boot_time: Option<DateTime<FixedOffset>>,
+    pub scanned_at: Option<DateTime<Local>>,
+    pub uptime_seconds: Option<i64>,
+}
+
+/// 用同一次扫描时间计算系统运行时长，未来启动时间不会生成负数结果。
+pub fn build_system_timeline(
+    install_time: Option<DateTime<FixedOffset>>,
+    last_boot_time: Option<DateTime<FixedOffset>>,
+    scanned_at: DateTime<Local>,
+) -> SystemTimeline {
+    let uptime_seconds = last_boot_time
+        .map(|time| scanned_at.fixed_offset() - time)
+        .filter(|duration| *duration >= chrono::Duration::zero())
+        .map(|duration| duration.num_seconds());
+    SystemTimeline {
+        install_time,
+        last_boot_time,
+        scanned_at: Some(scanned_at),
+        uptime_seconds,
+    }
+}
+
+/// 将运行秒数压缩为适合界面和报告的中文时长。
+pub fn format_uptime(seconds: Option<i64>) -> String {
+    let Some(seconds) = seconds.filter(|value| *value >= 0) else {
+        return "无法确认".to_string();
+    };
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    match (days, hours, minutes) {
+        (0, 0, minutes) => format!("{minutes}分钟"),
+        (0, hours, minutes) => format!("{hours}小时{minutes}分钟"),
+        (days, hours, minutes) => format!("{days}天{hours}小时{minutes}分钟"),
+    }
 }
 
 /// 去除 WMI 字符串两侧填充；空值保持“未提供”，不推测硬件身份。
@@ -48,6 +92,7 @@ pub fn format_bytes(value: Option<u64>) -> String {
 
 /// 通过 Windows 7 已提供的 WMI 类读取系统和硬件清单。
 pub fn collect_system_info() -> SystemInfoReport {
+    let scanned_at = Local::now();
     let connection = match COMLibrary::new()
         .map_err(io::Error::other)
         .and_then(|com| WMIConnection::new(com).map_err(io::Error::other))
@@ -57,18 +102,27 @@ pub fn collect_system_info() -> SystemInfoReport {
             return SystemInfoReport {
                 items: Vec::new(),
                 sources: vec![SourceStatus::from_io_error("WMI 系统与硬件信息", &error)],
+                timeline: SystemTimeline::default(),
             };
         }
     };
 
     let mut report = SystemInfoReport::default();
+    let mut timeline = SystemTimeline::default();
     query_into::<OperatingSystem>(
         &connection,
         "WMI 操作系统",
-        "SELECT Caption, Version, BuildNumber, OSArchitecture FROM Win32_OperatingSystem",
+        "SELECT Caption, Version, BuildNumber, OSArchitecture, InstallDate, LastBootUpTime FROM Win32_OperatingSystem",
         &mut report,
         |rows, items| {
-            for row in rows {
+            for (index, row) in rows.into_iter().enumerate() {
+                if index == 0 {
+                    timeline = build_system_timeline(
+                        row.install_date.map(|value| value.0),
+                        row.last_boot_up_time.map(|value| value.0),
+                        scanned_at,
+                    );
+                }
                 push(items, "操作系统", "名称", row.caption);
                 push(items, "操作系统", "版本", row.version);
                 push(items, "操作系统", "内部版本", row.build_number);
@@ -76,6 +130,7 @@ pub fn collect_system_info() -> SystemInfoReport {
             }
         },
     );
+    report.timeline = timeline;
     query_into::<ComputerSystem>(
         &connection,
         "WMI 计算机系统",
@@ -276,6 +331,8 @@ struct OperatingSystem {
     build_number: Option<String>,
     #[serde(rename = "OSArchitecture")]
     os_architecture: Option<String>,
+    install_date: Option<WMIDateTime>,
+    last_boot_up_time: Option<WMIDateTime>,
 }
 
 #[derive(Debug, Deserialize)]

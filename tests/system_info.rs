@@ -1,6 +1,8 @@
+use chrono::{FixedOffset, Local, TimeZone};
 use usb_device_history::app::SourceState;
 use usb_device_history::system_info::{
-    SystemInfoItem, collect_system_info, format_bytes, normalize_value,
+    SystemInfoItem, build_system_timeline, collect_system_info, format_bytes, format_uptime,
+    normalize_value,
 };
 
 #[test]
@@ -47,4 +49,32 @@ fn live_collection_always_explains_its_wmi_sources() {
     {
         assert!(!report.items.is_empty(), "WMI 返回记录后没有生成可显示信息");
     }
+}
+
+#[test]
+fn system_timeline_keeps_wmi_offsets_and_calculates_uptime() {
+    let offset = FixedOffset::east_opt(8 * 3600).unwrap();
+    let install = offset.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
+    let boot = offset.with_ymd_and_hms(2026, 7, 27, 8, 0, 0).unwrap();
+    let scanned =
+        boot.with_timezone(&Local) + chrono::Duration::hours(2) + chrono::Duration::minutes(3);
+
+    let timeline = build_system_timeline(Some(install), Some(boot), scanned);
+
+    assert_eq!(timeline.install_time, Some(install));
+    assert_eq!(timeline.last_boot_time, Some(boot));
+    assert_eq!(timeline.uptime_seconds, Some(7_380));
+    assert_eq!(format_uptime(timeline.uptime_seconds), "2小时3分钟");
+}
+
+#[test]
+fn impossible_boot_time_does_not_create_negative_uptime() {
+    let scanned = Local::now();
+    let future = scanned.fixed_offset() + chrono::Duration::minutes(1);
+
+    assert_eq!(
+        build_system_timeline(None, Some(future), scanned).uptime_seconds,
+        None
+    );
+    assert_eq!(format_uptime(None), "无法确认");
 }
