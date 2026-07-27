@@ -57,6 +57,7 @@ fn sample_scan() -> ScanReport {
             },
             sources: vec![source()],
         },
+        mobile: Default::default(),
         network: NetworkScanReport {
             events: vec![NetworkEvent {
                 time,

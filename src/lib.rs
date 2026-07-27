@@ -7,6 +7,7 @@ pub mod browser;
 pub mod device;
 pub mod eventlog;
 pub mod filter;
+pub mod mobile;
 pub mod mounted;
 pub mod network;
 pub mod pdf;
@@ -27,6 +28,7 @@ use app::UsbScanReport;
 use browser::BrowserScanReport;
 use chrono::{DateTime, Local, Utc};
 use device::UsbDevice;
+use mobile::MobileScanReport;
 use network::NetworkScanReport;
 use system_info::SystemInfoReport;
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
@@ -46,6 +48,7 @@ pub struct ScanReport {
     pub system: SystemInfoReport,
     pub updates: WindowsUpdateReport,
     pub usb: UsbScanReport,
+    pub mobile: MobileScanReport,
     pub network: NetworkScanReport,
     pub browser: BrowserScanReport,
 }
@@ -63,6 +66,7 @@ pub fn collect_scan_report_with_options(
     let system = system_info::collect_system_info();
     let updates = windows_update::collect_windows_updates();
     let usb = usb::collect_usb_report(include_all_users, progress);
+    let mobile = mobile::build_mobile_report(&usb.deep);
     let network = network::collect_network_report();
     let browser = browser::collect_browser_report();
     ScanReport {
@@ -70,6 +74,7 @@ pub fn collect_scan_report_with_options(
         system,
         updates,
         usb,
+        mobile,
         network,
         browser,
     }
