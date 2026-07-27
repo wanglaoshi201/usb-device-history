@@ -18,6 +18,7 @@ pub mod system_info;
 pub mod ui;
 pub mod usb;
 pub mod vendors;
+pub mod windows_update;
 pub mod wmi_query;
 
 use std::collections::HashMap;
