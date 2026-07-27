@@ -18,6 +18,22 @@ pub mod ie;
 
 const WINDOWS_TO_UNIX_MICROS: i64 = 11_644_473_600_000_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserRecordState {
+    HistoryRecorded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheEvidence {
+    Present,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisitOutcome {
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrowserVisit {
     pub time: DateTime<Utc>,
@@ -26,6 +42,9 @@ pub struct BrowserVisit {
     pub title: Option<String>,
     pub domain: Option<String>,
     pub url: String,
+    pub record_state: BrowserRecordState,
+    pub cache_evidence: CacheEvidence,
+    pub outcome: VisitOutcome,
     pub source_path: Option<PathBuf>,
 }
 

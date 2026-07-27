@@ -23,14 +23,17 @@ pub(super) const NETWORK_COLUMNS: [(&str, i32); 7] = [
     ("失败或断开原因", 200),
     ("来源 / 接口 GUID", 240),
 ];
-pub(super) const BROWSER_COLUMNS: [(&str, i32); 7] = [
+pub(super) const BROWSER_COLUMNS: [(&str, i32); 10] = [
     ("访问时间", 145),
-    ("浏览器", 105),
-    ("配置", 100),
-    ("页面标题", 180),
-    ("域名", 145),
-    ("完整 URL", 280),
-    ("来源", 200),
+    ("浏览器", 100),
+    ("配置", 90),
+    ("页面标题", 170),
+    ("域名", 140),
+    ("完整 URL", 260),
+    ("记录状态", 125),
+    ("缓存证据", 110),
+    ("访问结果", 100),
+    ("来源", 190),
 ];
 
 pub(super) unsafe fn set_list_columns(list: HWND, columns: &[(&str, i32)], metrics: UiMetrics) {
@@ -170,8 +173,8 @@ unsafe fn show_selected_details(state: &WindowState, row: usize) {
             .map(|visit| {
                 let values = browser_row_values(visit);
                 format!(
-                    "访问时间：{}\r\n浏览器：{}\r\n配置：{}\r\n页面标题：{}\r\n域名：{}\r\n完整 URL：{}\r\n来源：{}\r\n\r\n判读提示：浏览器记录不能证明网页已成功加载；断网或加载失败时可能留痕，也可能不留痕。",
-                    values[0], values[1], values[2], values[3], values[4], values[5], values[6]
+                    "访问时间：{}\r\n浏览器：{}\r\n配置：{}\r\n页面标题：{}\r\n域名：{}\r\n完整 URL：{}\r\n记录状态：{}\r\n缓存证据：{}\r\n访问结果：{}\r\n来源：{}\r\n\r\n判读提示：浏览器记录不能证明网页已成功加载；断网或加载失败时可能留痕，也可能不留痕。",
+                    values[0], values[1], values[2], values[3], values[4], values[5], values[6], values[7], values[8], values[9]
                 )
             }),
         _ => None,
@@ -182,7 +185,12 @@ unsafe fn show_selected_details(state: &WindowState, row: usize) {
 }
 
 unsafe fn sort_current_page(state: &mut WindowState, column: usize) {
-    if !matches!(state.page, Page::Network | Page::Browser) || column >= 7 {
+    let column_count = match state.page {
+        Page::Network => NETWORK_COLUMNS.len(),
+        Page::Browser => BROWSER_COLUMNS.len(),
+        _ => return,
+    };
+    if column >= column_count {
         return;
     }
     if state.sort_page == Some(state.page) && state.sort_column == column {

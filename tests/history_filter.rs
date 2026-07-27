@@ -1,5 +1,5 @@
 use chrono::{NaiveDate, TimeZone, Utc};
-use usb_device_history::browser::BrowserVisit;
+use usb_device_history::browser::{BrowserRecordState, BrowserVisit, CacheEvidence, VisitOutcome};
 use usb_device_history::filter::HistoryFilter;
 
 fn visit() -> BrowserVisit {
@@ -10,6 +10,9 @@ fn visit() -> BrowserVisit {
         title: Some("案件查询页面".to_string()),
         domain: Some("example.com".to_string()),
         url: "https://example.com/case/1".to_string(),
+        record_state: BrowserRecordState::HistoryRecorded,
+        cache_evidence: CacheEvidence::Unknown,
+        outcome: VisitOutcome::Unknown,
         source_path: None,
     }
 }

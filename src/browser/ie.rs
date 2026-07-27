@@ -9,9 +9,9 @@ use windows::Win32::System::Com::{
     CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Shell::CLSID_CUrlHistory;
-use windows::Win32::Web::InternetExplorer::{IUrlHistoryStg2, STATURL};
+use windows::Win32::Web::InternetExplorer::{IUrlHistoryStg2, STATURL, STATURLFLAG_ISCACHED};
 
-use super::{BrowserVisit, host_from_url};
+use super::{BrowserRecordState, BrowserVisit, CacheEvidence, VisitOutcome, host_from_url};
 
 const FILETIME_TO_UNIX_TICKS: u64 = 116_444_736_000_000_000;
 const MAX_IE_VISITS: usize = 100_000;
@@ -69,6 +69,13 @@ pub fn collect() -> io::Result<Vec<BrowserVisit>> {
             title: title.filter(|value| !value.trim().is_empty()),
             domain: Some(domain),
             url,
+            record_state: BrowserRecordState::HistoryRecorded,
+            cache_evidence: if item.dwFlags & STATURLFLAG_ISCACHED != 0 {
+                CacheEvidence::Present
+            } else {
+                CacheEvidence::Unknown
+            },
+            outcome: VisitOutcome::Unknown,
             source_path: None,
         });
     }

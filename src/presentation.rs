@@ -315,8 +315,10 @@ pub fn network_scan_summary(report: &NetworkScanReport) -> String {
     )
 }
 
-/// 生成浏览器虚拟列表的七个固定列。
-pub fn browser_row_values(visit: &BrowserVisit) -> [String; 7] {
+/// 生成浏览器虚拟列表的十个固定列，分别展示记录、缓存与结果边界。
+pub fn browser_row_values(visit: &BrowserVisit) -> [String; 10] {
+    use crate::browser::{BrowserRecordState, CacheEvidence, VisitOutcome};
+
     [
         visit
             .time
@@ -328,6 +330,19 @@ pub fn browser_row_values(visit: &BrowserVisit) -> [String; 7] {
         visit.title.clone().unwrap_or_else(|| "—".to_string()),
         visit.domain.clone().unwrap_or_else(|| "—".to_string()),
         visit.url.clone(),
+        match visit.record_state {
+            BrowserRecordState::HistoryRecorded => "已产生访问记录",
+        }
+        .to_string(),
+        match visit.cache_evidence {
+            CacheEvidence::Present => "有缓存证据",
+            CacheEvidence::Unknown => "无法确认",
+        }
+        .to_string(),
+        match visit.outcome {
+            VisitOutcome::Unknown => "无法确认",
+        }
+        .to_string(),
         visit
             .source_path
             .as_ref()

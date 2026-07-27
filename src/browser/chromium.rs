@@ -4,7 +4,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{BrowserVisit, chromium_time_to_utc, host_from_url};
+use super::{
+    BrowserRecordState, BrowserVisit, CacheEvidence, VisitOutcome, chromium_time_to_utc,
+    host_from_url,
+};
 
 /// 只查询访问表，不读取 downloads 等下载相关表。
 pub fn read_history_file(
@@ -46,6 +49,9 @@ pub fn read_history_file(
             title: title.filter(|value| !value.trim().is_empty()),
             domain: host_from_url(&url),
             url,
+            record_state: BrowserRecordState::HistoryRecorded,
+            cache_evidence: CacheEvidence::Unknown,
+            outcome: VisitOutcome::Unknown,
             source_path: Some(database.to_path_buf()),
         });
     }

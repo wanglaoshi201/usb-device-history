@@ -1,6 +1,8 @@
 use chrono::{TimeZone, Utc};
 use usb_device_history::app::{SourceState, SourceStatus};
-use usb_device_history::browser::{BrowserScanReport, BrowserVisit};
+use usb_device_history::browser::{
+    BrowserRecordState, BrowserScanReport, BrowserVisit, CacheEvidence, VisitOutcome,
+};
 use usb_device_history::presentation::{browser_row_values, browser_scan_summary};
 
 fn sample_visit() -> BrowserVisit {
@@ -11,6 +13,9 @@ fn sample_visit() -> BrowserVisit {
         title: Some("示例网站".to_string()),
         domain: Some("example.com".to_string()),
         url: "https://example.com/path".to_string(),
+        record_state: BrowserRecordState::HistoryRecorded,
+        cache_evidence: CacheEvidence::Present,
+        outcome: VisitOutcome::Unknown,
         source_path: Some("C:\\Browser\\History".into()),
     }
 }
@@ -24,7 +29,10 @@ fn formats_browser_history_row() {
     assert_eq!(row[3], "示例网站");
     assert_eq!(row[4], "example.com");
     assert_eq!(row[5], "https://example.com/path");
-    assert_eq!(row[6], "C:\\Browser\\History");
+    assert_eq!(row[6], "已产生访问记录");
+    assert_eq!(row[7], "有缓存证据");
+    assert_eq!(row[8], "无法确认");
+    assert_eq!(row[9], "C:\\Browser\\History");
 }
 
 #[test]

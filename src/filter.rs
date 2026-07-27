@@ -42,7 +42,7 @@ impl HistoryFilter {
         self.matches_text(&browser_row_values(visit)) && self.matches_date(Some(&visit.time))
     }
 
-    fn matches_text(&self, values: &[String; 7]) -> bool {
+    fn matches_text(&self, values: &[String]) -> bool {
         self.query.is_empty()
             || values
                 .iter()

@@ -1,7 +1,9 @@
 use chrono::{Local, TimeZone, Utc};
 use usb_device_history::ScanReport;
 use usb_device_history::app::{SourceState, SourceStatus, UsbScanReport};
-use usb_device_history::browser::{BrowserScanReport, BrowserVisit};
+use usb_device_history::browser::{
+    BrowserRecordState, BrowserScanReport, BrowserVisit, CacheEvidence, VisitOutcome,
+};
 use usb_device_history::network::{
     NetworkAction, NetworkEvent, NetworkKind, NetworkScanReport, WLAN_CHANNEL,
 };
@@ -82,6 +84,9 @@ fn sample_scan() -> ScanReport {
                 title: None,
                 domain: Some("example.com".to_string()),
                 url: "https://example.com/test".to_string(),
+                record_state: BrowserRecordState::HistoryRecorded,
+                cache_evidence: CacheEvidence::Unknown,
+                outcome: VisitOutcome::Unknown,
                 source_path: None,
             }],
             sources: vec![source()],

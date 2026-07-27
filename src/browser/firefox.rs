@@ -4,7 +4,10 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-use super::{BrowserVisit, firefox_time_to_utc, host_from_url};
+use super::{
+    BrowserRecordState, BrowserVisit, CacheEvidence, VisitOutcome, firefox_time_to_utc,
+    host_from_url,
+};
 
 /// 读取 Firefox 的页面访问表；不查询与下载相关的注释或附件表。
 pub fn read_history_file(database: &Path, profile: &str) -> rusqlite::Result<Vec<BrowserVisit>> {
@@ -42,6 +45,9 @@ pub fn read_history_file(database: &Path, profile: &str) -> rusqlite::Result<Vec
             title: title.filter(|value| !value.trim().is_empty()),
             domain: host_from_url(&url),
             url,
+            record_state: BrowserRecordState::HistoryRecorded,
+            cache_evidence: CacheEvidence::Unknown,
+            outcome: VisitOutcome::Unknown,
             source_path: Some(database.to_path_buf()),
         });
     }
