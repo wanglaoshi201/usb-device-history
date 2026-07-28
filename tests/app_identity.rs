@@ -298,23 +298,23 @@ mod windows_binary {
     }
 
     #[test]
-    fn built_executable_does_not_import_windows_8_winrt_error_api() {
+    fn built_executable_has_no_forbidden_win7_static_imports() {
         let executable =
             fs::read(env!("CARGO_BIN_EXE_usb-device-history")).expect("无法读取主程序");
+        let forbidden = super::read_text("scripts/win7-forbidden-imports.txt");
 
-        for forbidden in [
-            b"api-ms-win-core-winrt-error-l1-1-0.dll".as_slice(),
-            b"RoOriginateErrorW".as_slice(),
-            b"api-ms-win-core-winrt".as_slice(),
-            b"RoGetActivationFactory".as_slice(),
-            b"Windows.Devices.Bluetooth".as_slice(),
-        ] {
+        for name in forbidden
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let name = name.as_bytes();
             assert!(
                 !executable
-                    .windows(forbidden.len())
-                    .any(|window| window.eq_ignore_ascii_case(forbidden)),
-                "主程序含有 Windows 7 不支持的导入：{}",
-                String::from_utf8_lossy(forbidden)
+                    .windows(name.len())
+                    .any(|window| window.eq_ignore_ascii_case(name)),
+                "主程序含有 Win7 禁止的静态导入：{}",
+                String::from_utf8_lossy(name)
             );
         }
     }

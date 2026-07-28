@@ -1,0 +1,12 @@
+# 会阻止部分 Win7 启动的可选 DLL 或高版本 Windows 直接导入。
+bluetoothapis.dll
+api-ms-win-core-winrt
+RoOriginateErrorW
+RoGetActivationFactory
+GetSystemTimePreciseAsFileTime
+GetTempPath2
+WaitOnAddress
+WakeByAddress
+GetDpiForWindow
+CreateFile2
+GetOverlappedResultEx
