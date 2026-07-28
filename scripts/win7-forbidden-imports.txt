@@ -1,12 +1,12 @@
-# 会阻止部分 Win7 启动的可选 DLL 或高版本 Windows 直接导入。
-bluetoothapis.dll
-api-ms-win-core-winrt
-RoOriginateErrorW
-RoGetActivationFactory
-GetSystemTimePreciseAsFileTime
-GetTempPath2
-WaitOnAddress
-WakeByAddress
-GetDpiForWindow
-CreateFile2
-GetOverlappedResultEx
+# all 表示任何构建都禁止；win7 表示只检查 Win7 专用发布程序。
+all|bluetoothapis.dll
+all|api-ms-win-core-winrt
+all|RoOriginateErrorW
+all|RoGetActivationFactory
+win7|GetSystemTimePreciseAsFileTime
+win7|GetTempPath2
+win7|WaitOnAddress
+win7|WakeByAddress
+win7|GetDpiForWindow
+win7|CreateFile2
+win7|GetOverlappedResultEx

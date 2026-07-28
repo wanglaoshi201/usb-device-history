@@ -298,7 +298,7 @@ mod windows_binary {
     }
 
     #[test]
-    fn built_executable_has_no_forbidden_win7_static_imports() {
+    fn built_executable_has_no_forbidden_startup_imports() {
         let executable =
             fs::read(env!("CARGO_BIN_EXE_usb-device-history")).expect("无法读取主程序");
         let forbidden = super::read_text("scripts/win7-forbidden-imports.txt");
@@ -307,6 +307,7 @@ mod windows_binary {
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .filter_map(|line| line.strip_prefix("all|"))
         {
             let name = name.as_bytes();
             assert!(
