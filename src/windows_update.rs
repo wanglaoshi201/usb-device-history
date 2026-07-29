@@ -6,9 +6,10 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::UpdateAgent::{IUpdateSession, UpdateSession};
-use wmi::{COMLibrary, WMIConnection};
+use wmi::WMIConnection;
 
 use crate::app::{SourceState, SourceStatus};
+use crate::wmi_query;
 
 pub const MAX_UPDATE_HISTORY: i32 = 1_000;
 
@@ -211,9 +212,7 @@ fn collect_wua_history() -> (Vec<WindowsUpdateEntry>, SourceStatus, bool) {
 }
 
 fn collect_qfe() -> (Vec<QuickFixEntry>, SourceStatus) {
-    let result = (|| -> io::Result<Vec<QuickFixEntry>> {
-        let com = COMLibrary::new().map_err(io::Error::other)?;
-        let connection = WMIConnection::new(com).map_err(io::Error::other)?;
+    let result = wmi_query::with_connection(|connection: &WMIConnection| {
         let rows = connection
             .raw_query::<QuickFixRaw>(
                 "SELECT HotFixID, Description, InstalledBy, InstalledOn FROM Win32_QuickFixEngineering",
@@ -227,8 +226,8 @@ fn collect_qfe() -> (Vec<QuickFixEntry>, SourceStatus) {
                 installed_by: normalize(row.installed_by),
                 installed_on: normalize(row.installed_on),
             })
-            .collect())
-    })();
+            .collect::<Vec<_>>())
+    });
     match result {
         Ok(entries) => {
             let state = if entries.is_empty() {

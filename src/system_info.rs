@@ -3,9 +3,10 @@ use std::io;
 use chrono::{DateTime, FixedOffset, Local};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use wmi::{COMLibrary, WMIConnection, WMIDateTime};
+use wmi::{WMIConnection, WMIDateTime};
 
 use crate::app::{SourceState, SourceStatus};
+use crate::wmi_query;
 
 /// 一项可直接显示或写入报告的系统信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,24 +94,27 @@ pub fn format_bytes(value: Option<u64>) -> String {
 /// 通过 Windows 7 已提供的 WMI 类读取系统和硬件清单。
 pub fn collect_system_info() -> SystemInfoReport {
     let scanned_at = Local::now();
-    let connection = match COMLibrary::new()
-        .map_err(io::Error::other)
-        .and_then(|com| WMIConnection::new(com).map_err(io::Error::other))
-    {
-        Ok(connection) => connection,
-        Err(error) => {
-            return SystemInfoReport {
-                items: Vec::new(),
-                sources: vec![SourceStatus::from_io_error("WMI 系统与硬件信息", &error)],
-                timeline: SystemTimeline::default(),
-            };
-        }
-    };
+    match wmi_query::with_connection(|connection| {
+        Ok(collect_system_info_with_connection(connection, scanned_at))
+    }) {
+        Ok(report) => report,
+        Err(error) => SystemInfoReport {
+            items: Vec::new(),
+            sources: vec![SourceStatus::from_io_error("WMI 系统与硬件信息", &error)],
+            timeline: SystemTimeline::default(),
+        },
+    }
+}
 
+/// 复用一条 WMI 连接完成全部硬件查询，避免每个类别重复初始化 COM。
+fn collect_system_info_with_connection(
+    connection: &WMIConnection,
+    scanned_at: DateTime<Local>,
+) -> SystemInfoReport {
     let mut report = SystemInfoReport::default();
     let mut timeline = SystemTimeline::default();
     query_into::<OperatingSystem>(
-        &connection,
+        connection,
         "WMI 操作系统",
         "SELECT Caption, Version, BuildNumber, OSArchitecture, InstallDate, LastBootUpTime FROM Win32_OperatingSystem",
         &mut report,
@@ -132,7 +136,7 @@ pub fn collect_system_info() -> SystemInfoReport {
     );
     report.timeline = timeline;
     query_into::<ComputerSystem>(
-        &connection,
+        connection,
         "WMI 计算机系统",
         "SELECT Name, Manufacturer, Model, TotalPhysicalMemory FROM Win32_ComputerSystem",
         &mut report,
@@ -151,7 +155,7 @@ pub fn collect_system_info() -> SystemInfoReport {
         },
     );
     query_into::<Bios>(
-        &connection,
+        connection,
         "WMI BIOS",
         "SELECT Manufacturer, SMBIOSBIOSVersion, SerialNumber FROM Win32_BIOS",
         &mut report,
@@ -164,7 +168,7 @@ pub fn collect_system_info() -> SystemInfoReport {
         },
     );
     query_into::<BaseBoard>(
-        &connection,
+        connection,
         "WMI 主板",
         "SELECT Manufacturer, Product, SerialNumber FROM Win32_BaseBoard",
         &mut report,
@@ -177,7 +181,7 @@ pub fn collect_system_info() -> SystemInfoReport {
         },
     );
     query_into::<Processor>(
-        &connection,
+        connection,
         "WMI 处理器",
         "SELECT Name, ProcessorId, NumberOfCores, NumberOfLogicalProcessors FROM Win32_Processor",
         &mut report,
@@ -204,7 +208,7 @@ pub fn collect_system_info() -> SystemInfoReport {
         },
     );
     query_into::<PhysicalMemory>(
-        &connection,
+        connection,
         "WMI 物理内存",
         "SELECT Manufacturer, SerialNumber, Capacity, Speed FROM Win32_PhysicalMemory",
         &mut report,
@@ -240,7 +244,7 @@ pub fn collect_system_info() -> SystemInfoReport {
         },
     );
     query_into::<DiskDrive>(
-        &connection,
+        connection,
         "WMI 物理硬盘",
         "SELECT Model, SerialNumber, InterfaceType, MediaType, Size FROM Win32_DiskDrive",
         &mut report,
@@ -262,7 +266,7 @@ pub fn collect_system_info() -> SystemInfoReport {
         },
     );
     query_into::<NetworkAdapter>(
-        &connection,
+        connection,
         "WMI 物理网卡",
         "SELECT Name, NetConnectionID, MACAddress, AdapterType FROM Win32_NetworkAdapter WHERE PhysicalAdapter = TRUE AND MACAddress IS NOT NULL",
         &mut report,
