@@ -54,7 +54,7 @@ pub struct BrowserScanReport {
     pub sources: Vec<SourceStatus>,
 }
 
-/// 聚合当前登录用户的 IE、Chrome、Edge 和 Firefox 历史。
+/// 聚合当前登录用户的 IE、Chromium 系和 Firefox 历史。
 pub fn collect_browser_report() -> BrowserScanReport {
     let mut visits = Vec::new();
     let mut sources = Vec::new();
@@ -78,6 +78,7 @@ pub fn collect_browser_report() -> BrowserScanReport {
     match ScanTempDir::new() {
         Ok(mut temporary) => {
             let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
             collect_chromium_source(
                 r"Chrome 历史（%LOCALAPPDATA%\Google\Chrome\User Data）",
                 "Chrome",
@@ -98,10 +99,28 @@ pub fn collect_browser_report() -> BrowserScanReport {
                 &mut visits,
                 &mut sources,
             );
+            // 360安全浏览器和360极速浏览器均沿用 Chromium History 数据库格式。
+            // 只检查官方普通安装目录；自定义 --user-data-dir 不在此处推测。
+            collect_chromium_source(
+                r"360安全浏览器历史（%APPDATA%\360se6\User Data）",
+                "360安全浏览器",
+                app_data.as_ref().map(|root| root.join(r"360se6\User Data")),
+                &mut temporary,
+                &mut visits,
+                &mut sources,
+            );
+            collect_chromium_source(
+                r"360极速浏览器历史（%APPDATA%\360Chrome\Chrome\User Data）",
+                "360极速浏览器",
+                app_data
+                    .as_ref()
+                    .map(|root| root.join(r"360Chrome\Chrome\User Data")),
+                &mut temporary,
+                &mut visits,
+                &mut sources,
+            );
             collect_firefox_source(
-                std::env::var_os("APPDATA")
-                    .map(PathBuf::from)
-                    .map(|root| root.join(r"Mozilla\Firefox\Profiles")),
+                app_data.map(|root| root.join(r"Mozilla\Firefox\Profiles")),
                 &mut temporary,
                 &mut visits,
                 &mut sources,
@@ -114,6 +133,8 @@ pub fn collect_browser_report() -> BrowserScanReport {
             for name in [
                 r"Chrome 历史（%LOCALAPPDATA%\Google\Chrome\User Data）",
                 r"Edge 历史（%LOCALAPPDATA%\Microsoft\Edge\User Data）",
+                r"360安全浏览器历史（%APPDATA%\360se6\User Data）",
+                r"360极速浏览器历史（%APPDATA%\360Chrome\Chrome\User Data）",
                 r"Firefox 历史（%APPDATA%\Mozilla\Firefox\Profiles）",
             ] {
                 sources.push(SourceStatus::from_io_error(name, &error));
